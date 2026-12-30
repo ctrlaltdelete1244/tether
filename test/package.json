@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test client.test.mjs relay-protocol.test.mjs",
+    "mock": "node mock-relay.mjs"
+  },
+  "devDependencies": { "ws": "^8.18.0", "playwright-core": "1.49.1" }
+}
