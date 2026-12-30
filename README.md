@@ -1,0 +1,69 @@
+# Tether
+
+Send and read SMS that go out from a Galaxy Watch4 LTE's own number, typed on a laptop browser or a phone.
+
+**Status (v0.1.0, 2026-12-30): web client only.** The watch app and relay server are paused; the web client already
+speaks the full protocol ([PROTOCOL.md](PROTOCOL.md)) and has a **demo mode** with a pretend watch, so it can be used and
+tested now. Live: https://ctrlaltdelete1244.github.io/tether/
+
+| Part | Folder | Status |
+|---|---|---|
+| Web client (PWA) | `web/` | ✅ built, tested, deployed to GitHub Pages |
+| Protocol spec | `PROTOCOL.md` | ✅ v1 |
+| Mock relay + fake watch (dev/test) | `test/mock-relay.mjs` | ✅ reference for the real relay |
+| Relay server (Node `ws`, Render) | `relay/` | ⏸ not started |
+| Wear OS watch app (`com.greywolf.tether`) | `watch/` | ⏸ not started |
+
+## Web client
+
+Plain HTML/CSS/ES modules, no build step, no dependencies.
+
+* Pair once with the code shown on the watch (stored in `localStorage`), or tap **Try the demo**.
+* Conversation list, thread view, new message to a contact or any number, search across conversations and contacts.
+* Sent / delivered / failed ticks; failed texts show the watch's error in plain words and retry on tap.
+* Incoming texts appear live; a toast when you're in another conversation, a system notification when Tether is in the
+  background (turn on in Settings; Android needs the service worker, which is included).
+* SMS segment counter (GSM-7 160/153, Unicode 70/67) for long texts.
+* Connection states: waking relay (Render free tier sleeps), connecting, waiting for watch, connected, offline with backoff.
+* End-to-end encrypted (AES-256-GCM, key derived from the pairing code); the relay only sees a room id and sealed frames.
+* Installable PWA (manifest, icons, offline shell). Dark, one accent (teal). Two panes on wide screens, one pane on phones.
+
+Files: `index.html`, `app.css`, `app.js` (UI), `store.js` (state, no DOM), `protocol.js` (codes, keys, crypto, message
+types, SMS segments), `transport.js` (relay WebSocket + demo transport), `demo.js` (fake watch with made-up 555 numbers), `sw.js`, `manifest.webmanifest`, icons (`tools/make_icons.py` redraws the PNGs).
+
+### Run locally
+```
+cd web && python3 -m http.server 8080      # then open http://localhost:8080 and Try the demo
+```
+Or with the mock relay and a fake watch you can really pair with:
+```
+cd test && npm install && node mock-relay.mjs 8787 7K2M-9QXA-4TPD
+# open http://localhost:8787, enter code 7K2M-9QXA-4TPD, Relay server = http://localhost:8787
+```
+
+### Tests
+```
+cd test && npm install
+node --test client.test.mjs relay-protocol.test.mjs      # 13 tests: codes, keys, crypto, segments, store + fake watch, relay contract
+CHROME=/path/to/chromium node ui-smoke.mjs               # 21 headless-browser checks + screenshots to ../screenshots
+```
+CI (`.github/workflows/pages.yml`) runs the Node tests on every push to `main`, then deploys `web/` to GitHub Pages.
+
+### Deploy
+Push to `main` on `ctrlaltdelete1244/tether`. Settings → Pages → Source must be **GitHub Actions**.
+
+### Install on the OnePlus 6T
+Open https://ctrlaltdelete1244.github.io/tether/ in Chrome → ⋮ → **Add to Home screen / Install app**. On a laptop,
+Chrome/Edge show an install icon in the address bar; it also works as a normal tab.
+
+## Next phase (watch + relay)
+1. **Relay** (`relay/`): port `startRelay()` from `test/mock-relay.mjs` (drop static serving; add WS heartbeat, rate limit,
+   CORS on `/health`), `render.yaml` Blueprint (root dir `relay/`, `npm install`, `node server.js`, free plan, health check `/health`).
+   Point the web client's default relay URL (`DEFAULT_RELAY` in `web/app.js`, currently `https://tether-relay.onrender.com`) at the real service.
+2. **Watch app** (`watch/`, Kotlin, package `com.greywolf.tether`, minSdk 30): foreground service + OkHttp WebSocket with backoff,
+   pairing code screen, SmsManager multipart send with sent/delivered PendingIntents, SMS_RECEIVED receiver, Telephony and
+   Contacts providers for history, AES-GCM/PBKDF2 per PROTOCOL.md, on/off toggle, status, optional tile. New release keystore in
+   `keystore/` (never regenerate). Sideload via adb over Wi-Fi or Universal Installer (Galaxy Watch hides "Install unknown apps").
+3. Swap `test/mock-relay.mjs`'s fake watch for the real one and run `ui-smoke.mjs` against the deployed relay.
+
+Not in v1: picture/group MMS; waking a sleeping watch from the browser (needs FCM or polling); forward secrecy.
