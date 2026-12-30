@@ -1,0 +1,533 @@
+// Tether web client — UI. State lives in store.js, wire format in protocol.js, connections in transport.js.
+import { T, STATUS, deriveKeys, importKeyB64, normalizePairCode, formatPairCode, generatePairCode, smsSegments, phoneKey, looksLikePhone } from "./protocol.js";
+import { Store } from "./store.js";
+import { RelayTransport, DemoTransport } from "./transport.js";
+import { FakeWatch } from "./demo.js";
+
+const VERSION = "0.1.0";
+const DEFAULT_RELAY = "https://tether-relay.onrender.com"; // not deployed yet — change in Settings once the relay is live
+const LS_KEY = "tether.v1";
+const $ = (id) => document.getElementById(id);
+
+// ---------- settings ----------
+const settings = Object.assign({
+  relayUrl: DEFAULT_RELAY, pair: null, clientId: null, notify: false,
+  enterSends: matchMedia("(pointer: fine)").matches, demo: false,
+}, safeJSON(localStorage.getItem(LS_KEY)));
+if (!settings.clientId) settings.clientId = "c_" + Math.random().toString(36).slice(2, 12);
+saveSettings();
+function saveSettings() { localStorage.setItem(LS_KEY, JSON.stringify(settings)); }
+function safeJSON(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
+
+// ---------- runtime state ----------
+const store = new Store();
+let transport = null;
+let conn = { state: "offline", info: {} };
+let route = { view: "list" };        // {view:"list"} | {view:"thread", id} | {view:"new"}
+let composeRecipient = null;          // {address, name} while composing to someone with no thread yet
+let lastWarning = null;
+
+// ---------- small DOM helper ----------
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "style") el.setAttribute("style", v);
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return el;
+}
+function icon(id, cls) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  if (cls) s.setAttribute("class", cls);
+  const u = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  u.setAttribute("href", "#" + id); s.append(u); return s;
+}
+
+// ---------- formatting ----------
+const fmtTime = (d) => new Date(d).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+function startOfDay(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x.getTime(); }
+function fmtListDate(d) {
+  if (!d) return "";
+  const days = Math.round((startOfDay(Date.now()) - startOfDay(d)) / 864e5);
+  if (days <= 0) return fmtTime(d);
+  if (days === 1) return "Yesterday";
+  if (days < 7) return new Date(d).toLocaleDateString([], { weekday: "short" });
+  return new Date(d).toLocaleDateString([], { month: "short", day: "numeric", year: new Date(d).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+}
+function fmtDay(d) {
+  const days = Math.round((startOfDay(Date.now()) - startOfDay(d)) / 864e5);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return new Date(d).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric", year: new Date(d).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+}
+function fmtPhone(a) {
+  const d = String(a || "").replace(/\D/g, "");
+  if (d.length === 11 && d[0] === "1") return `+1 (${d.slice(1, 4)}) ${d.slice(4, 7)}-${d.slice(7)}`;
+  if (d.length === 10) return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
+  return a || "";
+}
+const displayName = (t) => (t && (store.nameFor(t.address, t.name))) || fmtPhone(t && t.address) || "Unknown";
+function hue(s) { let x = 0; for (const c of String(s)) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x % 360; }
+function avatar(name, address, cls = "") {
+  const known = name && !looksLikePhone(name);
+  const initials = known ? name.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() : "";
+  const el = h("div", { class: "avatar " + cls, style: `--c: hsl(${hue(phoneKey(address) || name)} 55% 68%)` });
+  if (initials && /\p{L}|\p{N}/u.test(initials)) el.textContent = initials; else el.append(icon("i-watch"));
+  return el;
+}
+function highlight(text, q) {
+  if (!q) return text;
+  const i = text.toLowerCase().indexOf(q.toLowerCase());
+  if (i < 0) return text;
+  return [text.slice(0, i), h("mark", {}, text.slice(i, i + q.length)), text.slice(i + q.length)];
+}
+function linkify(text) {
+  const out = []; const re = /\bhttps?:\/\/[^\s<]+[^\s<.,;:!?)\]'"]/gi; let last = 0, m;
+  while ((m = re.exec(text))) { out.push(text.slice(last, m.index), h("a", { href: m[0], target: "_blank", rel: "noopener noreferrer" }, m[0])); last = m.index + m[0].length; }
+  out.push(text.slice(last)); return out;
+}
+function statusIcon(status, error) {
+  switch (status) {
+    case "sending": case STATUS.QUEUED: return [icon("i-clock"), status === "sending" ? "Sending" : "Queued on watch"];
+    case STATUS.SENT: return [icon("i-check"), "Sent"];
+    case STATUS.DELIVERED: return [icon("i-check2", "tick2 delivered"), "Delivered"];
+    case STATUS.FAILED: return [icon("i-alert"), "Not sent · tap to retry"];
+    default: return [null, ""];
+  }
+}
+
+// ---------- connection ----------
+async function startConnection() {
+  stopConnection();
+  store.reset();
+  if (settings.demo) {
+    const keys = await deriveKeys(generatePairCode());
+    const watch = new FakeWatch();
+    transport = new DemoTransport({ watch, key: keys.key });
+    window.__tetherDemoWatch = watch; // handy for poking at it from devtools: __tetherDemoWatch.receive("+12185550142","hi")
+  } else if (settings.pair) {
+    const key = await importKeyB64(settings.pair.keyB64);
+    transport = new RelayTransport({ relayUrl: settings.relayUrl || DEFAULT_RELAY, roomId: settings.pair.roomId, key, clientId: settings.clientId });
+  } else return;
+  transport.onstate = (state, info) => { conn = { state, info: info || {} }; if (info && info.warning) { lastWarning = info.warning; toast(info.warning); } renderConn(); };
+  transport.onmessage = (m) => store.apply(m);
+  transport.onwatch = (online) => {
+    if (!online) { renderConn(); return; }
+    send({ type: T.HELLO, clientId: settings.clientId, app: "tether-web", version: VERSION });
+    send({ type: T.SYNC_REQUEST, limit: 60 });
+    send({ type: T.CONTACTS_REQUEST });
+    if (route.view === "thread" && !route.id.startsWith("new:")) send({ type: T.THREAD_REQUEST, threadId: route.id, limit: 60 });
+    renderConn();
+  };
+  transport.start();
+  renderAll();
+}
+function stopConnection() { if (transport) { transport.stop(); transport = null; } }
+function canSend() { return transport && (conn.state === "demo" || conn.state === "connected"); }
+async function send(payload) {
+  if (!transport) throw new Error("Not connected");
+  return transport.send(payload);
+}
+
+function connSummary() {
+  const st = conn.state;
+  if (st === "demo") return { cls: "demo", text: "Demo", banner: { cls: "demo", text: "Demo mode — sample conversations on a pretend watch. Nothing is really sent. Texts to “Failure Test” show what a failed send looks like." } };
+  if (st === "connected") {
+    const ws = store.watchStatus, w = store.watch;
+    if (w && w.perms && w.perms.send === false) return { cls: "bad", text: "Watch", banner: { cls: "bad", text: "Your watch is connected but Tether doesn't have permission to send SMS there. Open Tether on the watch and allow SMS." } };
+    if (ws && ws.sending === "blocked") return { cls: "bad", text: "Watch", banner: { cls: "bad", text: "The watch can't send texts right now" + (ws.detail ? ": " + ws.detail : ".") } };
+    return { cls: "ok", text: "Watch connected", banner: null };
+  }
+  if (st === "waking") return { cls: "busy", text: "Waking relay…", banner: { cls: "busy", text: "Waking the relay server… the free server naps when idle and takes up to a minute to start." } };
+  if (st === "connecting") return { cls: "busy", text: "Connecting…", banner: null };
+  if (st === "waiting") return { cls: "busy", text: "Waiting for watch", banner: { cls: "busy", text: "Connected to the relay. Waiting for your watch — make sure Tether is switched on there and the watch has a connection." } };
+  const i = conn.info || {};
+  if (i.fatal) return { cls: "bad", text: "Unpaired", banner: { cls: "bad", text: i.fatal } };
+  const secs = i.retryAt ? Math.max(0, Math.round((i.retryAt - Date.now()) / 1000)) : null;
+  return { cls: "bad", text: "Offline", banner: { cls: "bad", text: (i.reason || "Not connected") + (secs != null ? ` · retrying in ${secs}s` : "") } };
+}
+let connTick = null;
+function renderConn() {
+  const s = connSummary();
+  const pill = $("connPill");
+  pill.className = "pill " + s.cls; pill.querySelector(".pill-text").textContent = s.text;
+  const b = $("banner");
+  if (s.banner) { b.hidden = false; b.className = "banner " + s.banner.cls; b.textContent = s.banner.text; } else b.hidden = true;
+  clearTimeout(connTick);
+  if (conn.state === "offline" && conn.info && conn.info.retryAt) connTick = setTimeout(renderConn, 1000);
+  updateSendButton();
+  if (!$("settings").hidden) renderSettings();
+  if (route.view === "thread") renderThreadHeader();
+}
+
+// ---------- routing ----------
+function parseHash() {
+  const hsh = location.hash.replace(/^#\/?/, "");
+  if (hsh.startsWith("t/")) return { view: "thread", id: decodeURIComponent(hsh.slice(2)) };
+  if (hsh === "new") return { view: "new" };
+  return { view: "list" };
+}
+function go(hash, replace) {
+  if (replace) history.replaceState(history.state, "", hash); else if (location.hash !== hash) history.pushState(null, "", hash);
+  onRoute();
+}
+function onRoute() {
+  const prev = route;
+  route = parseHash();
+  if (route.view === "thread" && !store.threads.has(route.id) && store.synced) route = { view: "list" };
+  if (route.view !== "new" && prev.view === "new" && !(route.view === "thread")) composeRecipient = null;
+  $("shell").classList.toggle("in-thread", route.view !== "list");
+  if (route.view === "thread") openThread(route.id);
+  renderList();
+  renderThreadPane();
+}
+
+// ---------- list ----------
+function renderList() {
+  const list = $("threadList");
+  const q = $("search").value.trim();
+  const ql = q.toLowerCase();
+  list.replaceChildren();
+  let threads = store.sortedThreads();
+  if (q) threads = threads.filter(t => displayName(t).toLowerCase().includes(ql) || String(t.address).includes(q) || phoneKey(t.address).includes(phoneKey(q) || "§") || (t.snippet || "").toLowerCase().includes(ql));
+  if (!store.synced && !threads.length) {
+    list.append(h("div", { class: "list-empty" }, conn.state === "demo" || conn.state === "connected" ? "Loading conversations…" : "Conversations appear here once your watch connects."));
+    return;
+  }
+  if (q && threads.length) list.append(h("div", { class: "section-label" }, "Conversations"));
+  for (const t of threads) list.append(threadItem(t, q));
+  if (q) {
+    const contactHits = [];
+    for (const c of store.contacts) {
+      if (!(c.name.toLowerCase().includes(ql) || c.numbers.some(n => phoneKey(n).includes(phoneKey(q) || "§")))) continue;
+      for (const n of c.numbers) contactHits.push({ name: c.name, number: n });
+    }
+    if (contactHits.length) {
+      list.append(h("div", { class: "section-label" }, "Contacts"));
+      for (const c of contactHits.slice(0, 30)) list.append(contactItem(c, q, () => startCompose(c.number, c.name)));
+    }
+    if (looksLikePhone(q) && !threads.length) {
+      list.append(h("div", { class: "section-label" }, "Number"));
+      list.append(contactItem({ name: "Message " + fmtPhone(q), number: q }, "", () => startCompose(q, null)));
+    }
+    if (!threads.length && !contactHits.length && !looksLikePhone(q)) list.append(h("div", { class: "list-empty" }, `No results for “${q}”.`));
+  } else if (!threads.length) {
+    list.append(h("div", { class: "list-empty" }, "No conversations yet. Tap New to send a text from your watch's number."));
+  }
+}
+function threadItem(t, q) {
+  const name = displayName(t);
+  const active = route.view === "thread" && route.id === t.id;
+  const snippet = [];
+  if (t.lastDir === "out") {
+    if (t.lastStatus === STATUS.FAILED) snippet.push(h("span", { class: "fail" }, "Not sent · "));
+    else snippet.push("You: ");
+  }
+  snippet.push(...[].concat(highlight(t.snippet || "", q)));
+  return h("button", { class: `thread-item${active ? " active" : ""}${t.unread ? " unread" : ""}`, role: "listitem", onclick: () => { $("search").value = ""; go("#/t/" + encodeURIComponent(t.id)); } },
+    avatar(name, t.address),
+    h("div", { class: "meta" },
+      h("div", { class: "top" }, h("span", { class: "name" }, highlight(name, q)), h("span", { class: "time" }, fmtListDate(t.date))),
+      h("div", { class: "snippet" }, h("span", { style: "overflow:hidden;text-overflow:ellipsis" }, snippet))),
+    t.unread ? h("span", { class: "badge" }, String(t.unread)) : null);
+}
+function contactItem(c, q, onclick) {
+  return h("button", { class: "thread-item", onclick },
+    avatar(c.name, c.number),
+    h("div", { class: "meta" }, h("div", { class: "top" }, h("span", { class: "name" }, highlight(c.name, q))), h("div", { class: "snippet" }, fmtPhone(c.number))));
+}
+
+// ---------- thread pane ----------
+function openThread(id) {
+  if (id.startsWith("new:")) return;
+  if (!store.loaded.has(id) && canSend()) send({ type: T.THREAD_REQUEST, threadId: id, limit: 60 }).catch(() => {});
+  if (store.markRead(id) && canSend()) send({ type: T.MARK_READ, threadId: id }).catch(() => {});
+}
+function currentThreadId() { return route.view === "thread" ? route.id : null; }
+function renderThreadPane() {
+  const inThread = route.view === "thread" || route.view === "new";
+  $("emptyState").hidden = inThread;
+  $("threadView").hidden = !inThread;
+  if (!inThread) return;
+  const composing = route.view === "new" && !composeRecipient;
+  $("composeTo").hidden = !composing;
+  renderThreadHeader();
+  renderMessages(true);
+  updateSendButton();
+  if (composing) { renderSuggest(); setTimeout(() => $("toInput").focus(), 30); }
+  else if (matchMedia("(pointer: fine)").matches) setTimeout(() => $("msgInput").focus(), 30);
+}
+function renderThreadHeader() {
+  const av = $("threadAvatar"), nm = $("threadName"), sub = $("threadSub");
+  if (route.view === "new") {
+    if (composeRecipient) {
+      const name = composeRecipient.name || fmtPhone(composeRecipient.address);
+      av.replaceWith(Object.assign(avatar(name, composeRecipient.address, "sm"), { id: "threadAvatar" }));
+      nm.textContent = name; sub.textContent = composeRecipient.name ? fmtPhone(composeRecipient.address) : "New conversation";
+    } else {
+      av.replaceWith(Object.assign(h("div", { class: "avatar sm", style: "--c:#334155" }, icon("i-new")), { id: "threadAvatar" }));
+      nm.textContent = "New message"; sub.textContent = "Sent from your watch's number";
+    }
+    return;
+  }
+  const t = store.threads.get(route.id);
+  if (!t) return;
+  const name = displayName(t);
+  av.replaceWith(Object.assign(avatar(name, t.address, "sm"), { id: "threadAvatar" }));
+  nm.textContent = name;
+  sub.textContent = store.nameFor(t.address, t.name) ? fmtPhone(t.address) : (canSend() ? "via your watch" : connSummary().text);
+}
+function renderMessages(forceBottom) {
+  const box = $("messages");
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  box.replaceChildren();
+  if (route.view === "new") {
+    box.append(h("div", { class: "thread-loading" }, composeRecipient ? "Your text goes out from the watch's own number." : "Choose a contact or type a number."));
+    return;
+  }
+  const id = route.id;
+  const list = store.messages.get(id) || [];
+  if (!store.loaded.has(id) && !list.length) { box.append(h("div", { class: "thread-loading" }, canSend() ? "Loading messages…" : "Messages load when your watch is connected.")); return; }
+  if (store.hasMore.get(id)) box.append(h("button", { class: "load-more", onclick: () => loadEarlier(id) }, "Load earlier messages"));
+  let lastDay = null;
+  list.forEach((m, i) => {
+    const day = startOfDay(m.date);
+    if (day !== lastDay) { box.append(h("div", { class: "day" }, fmtDay(m.date))); lastDay = day; }
+    const next = list[i + 1];
+    const grouped = next && next.dir === m.dir && next.dir === "in" && next.date - m.date < 120000 && startOfDay(next.date) === day;
+    const groupedOut = next && m.dir === "out" && next.dir === "out" && next.date - m.date < 120000 && m.status === STATUS.DELIVERED && next.status === STATUS.DELIVERED;
+    const [ic, label] = m.dir === "out" ? statusIcon(m.status, m.error) : [null, ""];
+    const info = h("div", { class: "info", title: m.error && m.error.code ? "Error: " + m.error.code : null }, fmtTime(m.date), ic ? " · " : null, ic, m.dir === "out" ? label : null);
+    const err = m.status === STATUS.FAILED && m.error && m.error.message ? h("div", { class: "err" }, m.error.message) : null;
+    const el = h("div", { class: `msg ${m.dir} ${m.status || ""}${grouped || groupedOut ? " grouped" : ""}` }, h("div", { class: "bubble" }, linkify(m.body || "")), info, err);
+    if (m.status === STATUS.FAILED) el.addEventListener("click", () => retry(id, m));
+    box.append(el);
+  });
+  if (forceBottom || nearBottom) box.scrollTop = box.scrollHeight;
+}
+function loadEarlier(id) {
+  const list = store.messages.get(id) || [];
+  const before = list.length ? list[0].date : Date.now();
+  const box = $("messages"); const prevH = box.scrollHeight;
+  const off = store.on((k, tid) => { if (k === "messages" && tid === id) { off(); requestAnimationFrame(() => { box.scrollTop = box.scrollHeight - prevH; }); } });
+  send({ type: T.THREAD_REQUEST, threadId: id, before, limit: 60 }).catch(e => { off(); toast(e.message); });
+}
+
+// ---------- compose ----------
+function startCompose(address, name) {
+  $("search").value = "";
+  const existing = store.threadByAddress(address);
+  if (existing) { go("#/t/" + encodeURIComponent(existing.id)); return; }
+  composeRecipient = { address, name: name || store.nameFor(address) };
+  if (route.view === "new") { renderThreadPane(); renderList(); } else go("#/new");
+}
+function renderSuggest() {
+  const q = $("toInput").value.trim(); const ql = q.toLowerCase();
+  const box = $("toSuggest"); box.replaceChildren();
+  const hits = [];
+  for (const c of store.contacts) {
+    if (q && !(c.name.toLowerCase().includes(ql) || c.numbers.some(n => phoneKey(n).includes(phoneKey(q) || "§")))) continue;
+    for (const n of c.numbers) hits.push({ name: c.name, number: n });
+  }
+  if (looksLikePhone(q)) box.append(contactItem({ name: "Send to " + fmtPhone(q), number: q }, "", () => pickRecipient(q, null)));
+  for (const c of hits.slice(0, 40)) box.append(contactItem(c, q, () => pickRecipient(c.number, c.name)));
+  if (!hits.length && !looksLikePhone(q)) box.append(h("div", { class: "list-empty" }, store.contacts.length ? "No matching contacts. Type a phone number to text it." : "Type a phone number. Contacts appear once your watch connects."));
+}
+function pickRecipient(address, name) {
+  $("toInput").value = "";
+  const existing = store.threadByAddress(address);
+  if (existing) { go("#/t/" + encodeURIComponent(existing.id), true); return; }
+  composeRecipient = { address, name: name || store.nameFor(address) };
+  renderThreadPane();
+}
+
+function updateSendButton() {
+  const text = $("msgInput").value;
+  const hasTarget = route.view === "thread" || (route.view === "new" && composeRecipient);
+  $("sendBtn").disabled = !text.trim() || !hasTarget;
+  const seg = smsSegments(text);
+  const info = $("segInfo");
+  if (seg.units > 100 || seg.segments > 1) {
+    const cap = seg.segments <= 1 ? seg.perSegment : seg.segments * seg.perSegment;
+    info.textContent = `${seg.segments} SMS · ${cap - seg.units} left${seg.encoding === "UCS-2" ? " · emoji/unicode" : ""}`;
+  } else info.textContent = "";
+}
+function autosize() { const ta = $("msgInput"); ta.style.height = "auto"; ta.style.height = Math.min(160, ta.scrollHeight) + "px"; }
+
+async function doSend() {
+  const body = $("msgInput").value.trim();
+  if (!body) return;
+  let to;
+  if (route.view === "thread") { const t = store.threads.get(route.id); if (!t) return; to = t.address; }
+  else if (route.view === "new" && composeRecipient) to = composeRecipient.address;
+  else return;
+  if (!canSend()) { toast(conn.state === "waiting" ? "Your watch isn't connected yet — the text wasn't sent." : "Not connected to your watch — the text wasn't sent."); return; }
+  $("msgInput").value = ""; autosize(); updateSendButton();
+  const { threadId, payload } = store.addOutgoing(to, body);
+  if (route.view === "new") { composeRecipient = null; go("#/t/" + encodeURIComponent(threadId), true); }
+  try { await send(payload); } catch (e) { store.failLocal(payload.clientMsgId, "Couldn't reach the watch: " + e.message); }
+}
+async function retry(threadId, m) {
+  if (!canSend()) { toast("Not connected to your watch."); return; }
+  store.removeMessage(threadId, m);
+  const { payload } = store.addOutgoing(m.address, m.body);
+  try { await send(payload); } catch (e) { store.failLocal(payload.clientMsgId, "Couldn't reach the watch: " + e.message); }
+}
+
+// ---------- notifications ----------
+async function notifyIncoming(thread, message) {
+  const viewing = !document.hidden && currentThreadId() === thread.id;
+  if (viewing) {
+    if (store.markRead(thread.id) && canSend()) send({ type: T.MARK_READ, threadId: thread.id }).catch(() => {});
+    return;
+  }
+  const name = displayName(thread);
+  if (!document.hidden) { toast(h("span", {}, h("b", {}, name), " ", message.body.length > 80 ? message.body.slice(0, 80) + "…" : message.body), () => go("#/t/" + encodeURIComponent(thread.id))); return; }
+  if (!settings.notify || !("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
+    const opts = { body: message.body, tag: "t-" + thread.id, renotify: true, icon: "icon-192.png", badge: "icon-192.png", data: { threadId: thread.id } };
+    if (reg) await reg.showNotification(name, opts);
+    else { const n = new Notification(name, opts); n.onclick = () => { focus(); go("#/t/" + encodeURIComponent(thread.id)); }; }
+  } catch {}
+}
+
+// ---------- settings sheet ----------
+function openSettings() { $("settings").hidden = false; $("sheetBackdrop").hidden = false; renderSettings(); }
+function closeSettings() { $("settings").hidden = true; $("sheetBackdrop").hidden = true; }
+function renderSettings() {
+  const w = store.watch, ws = store.watchStatus, s = connSummary();
+  const kv = (k, v, cls) => h("div", { class: "kv" }, h("span", {}, k), h("span", { class: cls }, v));
+  const card = $("connCard"); card.replaceChildren(...[
+    kv("Mode", settings.demo ? "Demo" : settings.pair ? "Paired" : "Not paired"),
+    kv("Connection", s.text, s.cls === "ok" || s.cls === "demo" ? "ok" : s.cls === "bad" ? "bad" : null),
+    !settings.demo && settings.pair ? kv("Pairing code", "••••-••••-" + settings.pair.code.slice(-4)) : null,
+    w ? kv("Watch", w.device || "Watch") : null,
+    w && w.number ? kv("Number", fmtPhone(w.number)) : null,
+    w && w.perms ? kv("SMS permissions", ["send", "read", "receive", "contacts"].map(p => (w.perms[p] ? "✓ " : "✗ ") + p).join("  "), Object.values(w.perms).every(Boolean) ? "ok" : "bad") : null,
+    ws && ws.battery != null ? kv("Watch battery", ws.battery + "%" + (ws.network ? " · " + ws.network : "")) : null,
+    lastWarning ? kv("Last warning", lastWarning, "bad") : null,
+  ].filter(Boolean));
+  $("notifyToggle").checked = settings.notify && ("Notification" in window) && Notification.permission === "granted";
+  $("enterToggle").checked = settings.enterSends;
+  $("relayInput").value = settings.relayUrl || "";
+  $("toggleDemo").textContent = settings.demo ? (settings.pair ? "Exit demo (back to my watch)" : "Exit demo") : "Open the demo";
+  $("unpairBtn").hidden = !settings.pair;
+  $("ver").textContent = VERSION;
+}
+
+// ---------- toast ----------
+let toastTimer = null;
+function toast(content, onclick) {
+  const el = $("toast");
+  el.replaceChildren(content.nodeType ? content : document.createTextNode(String(content)));
+  el.hidden = false;
+  el.onclick = () => { el.hidden = true; onclick && onclick(); };
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { el.hidden = true; }, 4500);
+}
+
+// ---------- top-level render ----------
+function renderAll() {
+  const paired = settings.demo || settings.pair;
+  $("onboard").hidden = !!paired;
+  $("shell").hidden = !paired;
+  if (!paired) return;
+  renderConn(); renderList(); renderThreadPane();
+}
+
+// ---------- events ----------
+store.on((kind, data) => {
+  if (kind === "threads" || kind === "contacts") {
+    renderList();
+    if (route.view === "thread") renderThreadHeader();
+    if (route.view === "new" && !composeRecipient) renderSuggest();
+    document.title = store.totalUnread() ? `(${store.totalUnread()}) Tether` : "Tether";
+    if (route.view === "thread" && store.synced && !store.threads.has(route.id)) go("#/", true);
+  } else if (kind === "messages") { if (data === currentThreadId()) renderMessages(false); }
+  else if (kind === "rekey") { if (currentThreadId() === data.from) go("#/t/" + encodeURIComponent(data.to), true); }
+  else if (kind === "incoming") notifyIncoming(data.thread, data.message);
+  else if (kind === "watch") { renderConn(); }
+  else if (kind === "error") toast("Watch: " + (data.message || data.code));
+});
+
+$("pairForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const code = normalizePairCode($("pairCode").value);
+  const err = $("pairError");
+  if (!code) { err.hidden = false; err.textContent = "That code should be 12 letters and numbers, like 7K2M-9QXA-4TPD."; return; }
+  err.hidden = true;
+  const btn = $("pairBtn"); btn.disabled = true; btn.textContent = "Pairing…";
+  try {
+    const keys = await deriveKeys(code);
+    const relay = $("pairRelay").value.trim();
+    if (relay) settings.relayUrl = relay;
+    settings.pair = { code: keys.code, roomId: keys.roomId, keyB64: keys.keyB64, at: Date.now() };
+    settings.demo = false; saveSettings();
+    $("pairCode").value = "";
+    await startConnection();
+  } catch (ex) { err.hidden = false; err.textContent = ex.message; }
+  finally { btn.disabled = false; btn.textContent = "Pair"; }
+});
+$("pairCode").addEventListener("input", (e) => {
+  const raw = e.target.value.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 12);
+  e.target.value = raw.replace(/(.{4})(?=.)/g, "$1-");
+});
+$("demoBtn").addEventListener("click", async () => { settings.demo = true; saveSettings(); await startConnection(); });
+$("settingsBtn").addEventListener("click", openSettings);
+$("connPill").addEventListener("click", openSettings);
+$("closeSettings").addEventListener("click", closeSettings);
+$("sheetBackdrop").addEventListener("click", closeSettings);
+$("notifyToggle").addEventListener("change", async (e) => {
+  if (e.target.checked) {
+    if (!("Notification" in window)) { toast("This browser doesn't support notifications."); e.target.checked = false; return; }
+    const p = await Notification.requestPermission();
+    settings.notify = p === "granted";
+    if (p !== "granted") toast("Notifications are blocked for this site in the browser's settings.");
+  } else settings.notify = false;
+  saveSettings(); renderSettings();
+});
+$("enterToggle").addEventListener("change", (e) => { settings.enterSends = e.target.checked; saveSettings(); });
+$("saveRelay").addEventListener("click", async () => {
+  settings.relayUrl = $("relayInput").value.trim() || DEFAULT_RELAY; saveSettings();
+  if (!settings.demo) { await startConnection(); toast("Reconnecting to " + settings.relayUrl); }
+  else toast("Saved. The demo doesn't use the relay.");
+});
+$("toggleDemo").addEventListener("click", async () => {
+  settings.demo = !settings.demo; saveSettings(); closeSettings(); go("#/", true);
+  if (settings.demo || settings.pair) await startConnection(); else { stopConnection(); store.reset(); renderAll(); }
+});
+$("unpairBtn").addEventListener("click", async () => {
+  if (!confirm("Unpair this device? You'll need a new code from the watch to reconnect.")) return;
+  settings.pair = null; settings.demo = false; saveSettings(); closeSettings();
+  stopConnection(); store.reset(); go("#/", true); renderAll();
+});
+$("newBtn").addEventListener("click", () => { composeRecipient = null; go("#/new"); });
+$("backBtn").addEventListener("click", () => { if (history.length > 1 && history.state !== "root") history.back(); else go("#/", true); });
+$("search").addEventListener("input", renderList);
+$("toInput").addEventListener("input", renderSuggest);
+$("toInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); const q = e.target.value.trim(); const first = $("toSuggest").querySelector(".thread-item"); if (first) first.click(); else if (looksLikePhone(q)) pickRecipient(q, null); }
+});
+$("msgInput").addEventListener("input", () => { autosize(); updateSendButton(); });
+$("msgInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && settings.enterSends && !e.isComposing) { e.preventDefault(); doSend(); }
+});
+$("composer").addEventListener("submit", (e) => { e.preventDefault(); doSend(); });
+window.addEventListener("popstate", onRoute);
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (!$("settings").hidden) closeSettings(); else if (route.view !== "list") go("#/", true); } });
+
+// service worker (offline shell + notifications)
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+  navigator.serviceWorker.addEventListener("message", (e) => { if (e.data && e.data.openThread) go("#/t/" + encodeURIComponent(e.data.openThread)); });
+}
+
+// boot
+route = parseHash();
+history.replaceState("root", "", location.hash || "#/");
+if (settings.demo || settings.pair) startConnection().then(onRoute); else renderAll();
+window.__tether = { store, settings, get conn() { return conn; }, formatPairCode };
