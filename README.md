@@ -67,3 +67,5 @@ Chrome/Edge show an install icon in the address bar; it also works as a normal t
 3. Swap `test/mock-relay.mjs`'s fake watch for the real one and run `ui-smoke.mjs` against the deployed relay.
 
 Not in v1: picture/group MMS; waking a sleeping watch from the browser (needs FCM or polling); forward secrecy.
+
+<!-- redeploy check -->
