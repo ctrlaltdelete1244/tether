@@ -11,7 +11,13 @@ const SHOTS = path.join(here, "..", "screenshots");
 await mkdir(SHOTS, { recursive: true });
 const relay = await startRelay({ port: 0 });
 const base = `http://127.0.0.1:${relay.port}`;
-const browser = await chromium.launch({ executablePath: process.env.CHROME, args: ["--no-sandbox"] });
+// Remote runs in a sandbox may need the egress proxy (HTTPS_PROXY with credentials).
+const proxyOpt = (() => {
+  if (!process.env.RELAY_URL || !process.env.HTTPS_PROXY) return undefined;
+  const u = new URL(process.env.HTTPS_PROXY);
+  return { server: `${u.protocol}//${u.host}`, username: decodeURIComponent(u.username), password: decodeURIComponent(u.password), bypass: "127.0.0.1,localhost" };
+})();
+const browser = await chromium.launch({ executablePath: process.env.CHROME, args: ["--no-sandbox"], proxy: proxyOpt });
 const errors = [];
 let ok = 0; const check = (cond, msg) => { if (!cond) throw new Error("FAILED: " + msg); ok++; console.log("  ✓ " + msg); };
 
@@ -100,13 +106,16 @@ try {
 
   console.log("Real pairing against the mock relay + fake watch");
   const code = "7K2M-9QXA-4TPD";
-  const w = await startFakeWatch({ relay: `ws://127.0.0.1:${relay.port}`, pairCode: code });
+  const REMOTE = process.env.RELAY_URL ? process.env.RELAY_URL.replace(/\/+$/, "") : null;
+  const wsBase = REMOTE ? REMOTE.replace(/^http/, "ws") : `ws://127.0.0.1:${relay.port}`;
+  if (REMOTE) console.log("  (through deployed relay " + REMOTE + ")");
+  const w = await startFakeWatch({ relay: wsBase, pairCode: code });
   const r = await page({ width: 412, height: 869 }, true);
   await r.goto(base + "/");
   await r.fill("#pairCode", "7k2m9qxa4tpd");
   check((await r.inputValue("#pairCode")) === "7K2M-9QXA-4TPD", "code input auto-formats");
   await r.click(".advanced summary");
-  await r.fill("#pairRelay", base);
+  await r.fill("#pairRelay", REMOTE || base);
   await r.click("#pairBtn");
   await r.waitForSelector("#connPill.ok", { timeout: 10000 });
   check(true, "paired: Watch connected");
@@ -115,15 +124,15 @@ try {
   await r.fill("#msgInput", "relay test");
   await r.click("#sendBtn");
   await r.waitForSelector(".msg.out.delivered >> text=relay test", { timeout: 6000 });
-  check(relay.stats.seen.every(s => !s.includes("relay test")), "relay only saw ciphertext");
+  check(REMOTE || relay.stats.seen.every(s => !s.includes("relay test")), REMOTE ? "send delivered through deployed relay" : "relay only saw ciphertext");
   w.watch.receive("+1 218 555 0177", "live incoming via relay");
   await r.waitForSelector(".msg.in >> text=live incoming via relay", { timeout: 4000 });
   check(true, "incoming text appears live in the open thread");
   w.close();
-  await r.waitForSelector("#connPill.busy", { timeout: 4000, state: "attached" });
+  await r.waitForSelector("#connPill.busy", { timeout: REMOTE ? 80000 : 4000, state: "attached" });
   check((await r.textContent("#banner")).includes("Waiting for your watch"), "watch going away shows waiting banner");
   await r.goBack(); await r.waitForTimeout(200); await shot(r, "08-paired-waiting-phone");
-  const w2 = await startFakeWatch({ relay: `ws://127.0.0.1:${relay.port}`, pairCode: code });
+  const w2 = await startFakeWatch({ relay: wsBase, pairCode: code });
   await r.waitForSelector("#connPill.ok", { timeout: 8000, state: "attached" });
   check(true, "watch reconnect restores connection");
   w2.close();
