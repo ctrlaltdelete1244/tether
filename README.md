@@ -2,17 +2,17 @@
 
 Send and read SMS that go out from a Galaxy Watch4 LTE's own number, typed on a laptop browser or a phone.
 
-**Status (v0.1.0, 2026-12-30): web client only.** The watch app and relay server are paused; the web client already
-speaks the full protocol ([PROTOCOL.md](PROTOCOL.md)) and has a **demo mode** with a pretend watch, so it can be used and
-tested now. Live: https://ctrlaltdelete1244.github.io/tether/
+**Status (2026-12-30): all three parts built.** Web client v0.2.0 (live: https://ctrlaltdelete1244.github.io/tether/),
+relay live at https://tether-relay-wy1m.onrender.com (Render free), Wear OS watch app 1.0.0 (`com.greywolf.tether`).
+Install on the watch: [WATCH_SETUP.md](WATCH_SETUP.md). Not yet tried on the real watch.
 
 | Part | Folder | Status |
 |---|---|---|
 | Web client (PWA) | `web/` | ✅ built, tested, deployed to GitHub Pages |
 | Protocol spec | `PROTOCOL.md` | ✅ v1 |
 | Mock relay + fake watch (dev/test) | `test/mock-relay.mjs` | ✅ reference for the real relay |
-| Relay server (Node `ws`, Render) | `relay/` | ⏸ not started |
-| Wear OS watch app (`com.greywolf.tether`) | `watch/` | ⏸ not started |
+| Relay server (Node `ws`, Render) | `relay/`, `render.yaml` | ✅ live: https://tether-relay-wy1m.onrender.com |
+| Wear OS watch app (`com.greywolf.tether`) | `watch/` | ✅ 1.0.0 built + signed; untested on hardware |
 
 ## Web client
 
@@ -56,16 +56,32 @@ Push to `main` on `ctrlaltdelete1244/tether`. Settings → Pages → Source must
 Open https://ctrlaltdelete1244.github.io/tether/ in Chrome → ⋮ → **Add to Home screen / Install app**. On a laptop,
 Chrome/Edge show an install icon in the address bar; it also works as a normal tab.
 
-## Next phase (watch + relay)
-1. **Relay** (`relay/`): port `startRelay()` from `test/mock-relay.mjs` (drop static serving; add WS heartbeat, rate limit,
-   CORS on `/health`), `render.yaml` Blueprint (root dir `relay/`, `npm install`, `node server.js`, free plan, health check `/health`).
-   Point the web client's default relay URL (`DEFAULT_RELAY` in `web/app.js`, currently `https://tether-relay.onrender.com`) at the real service.
-2. **Watch app** (`watch/`, Kotlin, package `com.greywolf.tether`, minSdk 30): foreground service + OkHttp WebSocket with backoff,
-   pairing code screen, SmsManager multipart send with sent/delivered PendingIntents, SMS_RECEIVED receiver, Telephony and
-   Contacts providers for history, AES-GCM/PBKDF2 per PROTOCOL.md, on/off toggle, status, optional tile. New release keystore in
-   `keystore/` (never regenerate). Sideload via adb over Wi-Fi or Universal Installer (Galaxy Watch hides "Install unknown apps").
-3. Swap `test/mock-relay.mjs`'s fake watch for the real one and run `ui-smoke.mjs` against the deployed relay.
+## Relay
+See [relay/README.md](relay/README.md). Render web service `tether-relay` (Oregon, free, root dir `relay`, public-repo deploy,
+so redeploy manually from the Render dashboard after changing `relay/`). Free instances sleep after ~15 min idle; the watch's
+connection (or its 2-minute checks in on-demand mode) keeps it awake.
+
+## Watch app (`watch/`)
+Kotlin, no AndroidX, OkHttp WebSocket; minSdk 30 (Wear OS 3), targetSdk 34. One screen: on/off, status, pairing code
+(+ "New code"), stay-connected mode (Always / Only while a device is open: checks every 2 min, stays while a client is
+connected), recent activity, a red card when sending is blocked, permission prompt. Foreground service with reconnect +
+exponential backoff (1 s → 60 s), network-change reconnect, `/health` wake before connecting. SmsManager multipart send
+with per-part sent/delivered PendingIntents → `sms.status`; SMS_RECEIVED → `sms.incoming`; history from the Telephony
+provider (read-only, not the default SMS app), names from Contacts. Repeated `clientMsgId`s are ignored.
+
+Build (Hark sandbox): `cd watch && ./g.sh build testReleaseUnitTest assembleRelease` (local arm64 SDK, offline Gradle cache).
+Anywhere else: Android Studio / Gradle 8.9 + AGP 8.5.2 with `watch/keystore.properties` (`file=`, `password=`, `alias=tether`).
+**Release key:** `keystore/tether-release.jks` (not in git; passwords in `keystore/KEYSTORE.txt`). Never regenerate it.
+Cert SHA-256 `5d7fdb97…74dd77d5`.
+
+## Tests
+```
+cd test && npm install
+node --test client.test.mjs relay-protocol.test.mjs relay-server.test.mjs   # 16: client + mock relay + REAL relay (relay/server.js)
+RELAY_URL=https://tether-relay-wy1m.onrender.com node --test relay-server.test.mjs   # same contract against the deployed relay
+CHROME=/path/to/chromium node ui-smoke.mjs          # 21 headless-browser checks, incl. pairing through relay + fake watch
+cd ../watch && ./g.sh t testReleaseUnitTest          # Kotlin crypto vs the JS (test/vectors/crypto-vectors.json) + screenshots
+node tools/make_vectors.mjs                          # regenerate the shared vectors from web/protocol.js
+```
 
 Not in v1: picture/group MMS; waking a sleeping watch from the browser (needs FCM or polling); forward secrecy.
-
-<!-- redeploy check -->
