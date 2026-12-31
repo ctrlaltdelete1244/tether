@@ -22,6 +22,47 @@ export function sniffMime(bytes, fallback = "") {
 }
 
 // ---------- GIF ----------
+/**
+ * Make a GIF loop forever. Carriers often strip the NETSCAPE2.0 loop block from MMS GIFs,
+ * and browsers then play them once. Sets an existing loop count to 0 (forever) or inserts one.
+ * Returns the input unchanged if it isn't a GIF or can't be parsed.
+ */
+export function forceGifLoop(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  try {
+    if (b.length < 13 || b[0] !== 0x47 || b[1] !== 0x49 || b[2] !== 0x46) return bytes;
+    let p = 13;
+    if (b[10] & 0x80) p += 3 * (1 << ((b[10] & 7) + 1));
+    const afterGct = p;
+    const skipSub = (q) => { while (q < b.length && b[q] !== 0) q += b[q] + 1; return q + 1; };
+    let found = false;
+    while (p < b.length) {
+      const t = b[p];
+      if (t === 0x3b) break;
+      if (t === 0x21) {
+        const label = b[p + 1];
+        if (label === 0xff && b[p + 2] === 11) {
+          const id = String.fromCharCode(...b.subarray(p + 3, p + 14));
+          if ((id === "NETSCAPE2.0" || id === "ANIMEXTS1.0") && b[p + 14] === 3 && b[p + 15] === 1) {
+            if (b[p + 16] !== 0 || b[p + 17] !== 0) { const out = b.slice(); out[p + 16] = 0; out[p + 17] = 0; return out; }
+            found = true;
+          }
+        }
+        p = skipSub(p + 2);
+      } else if (t === 0x2c) {
+        let q = p + 10;
+        if (b[p + 9] & 0x80) q += 3 * (1 << ((b[p + 9] & 7) + 1));
+        p = skipSub(q + 1);
+      } else return bytes;
+    }
+    if (found) return bytes;
+    const ext = new Uint8Array([0x21, 0xff, 0x0b, ...new TextEncoder().encode("NETSCAPE2.0"), 0x03, 0x01, 0x00, 0x00, 0x00]);
+    const out = new Uint8Array(b.length + ext.length);
+    out.set(b.subarray(0, afterGct), 0); out.set(ext, afterGct); out.set(b.subarray(afterGct), afterGct + ext.length);
+    return out;
+  } catch { return bytes; }
+}
+
 /** Box-filter resize of RGBA pixels (area average, alpha-weighted). */
 export function resizeRGBA(src, sw, sh, dw, dh) {
   if (sw === dw && sh === dh) return src;
@@ -197,7 +238,7 @@ export async function prepareAttachment(file, budget, limits = {}) {
     let gif;
     try { gif = await compressGif(raw, budget, { maxSide: Math.min(480, limits.maxW || 480, limits.maxH || 480) }); }
     catch { gif = { still: true, note: "This GIF couldn't be read, so it will be sent as a still picture if possible." }; }
-    if (!gif.still) return { bytes: gif.bytes, mime: "image/gif", width: gif.width, height: gif.height, name: name + ".gif", note: gif.note, animated: gif.frames > 1 };
+    if (!gif.still) return { bytes: forceGifLoop(gif.bytes), mime: "image/gif", width: gif.width, height: gif.height, name: name + ".gif", note: gif.note, animated: gif.frames > 1 };
     const bmp = await createImageBitmap(new Blob([raw], { type: "image/gif" }));
     const p = await compressPhoto(bmp, budget, limits);
     return { ...p, name: name + ".jpg", note: gif.note, animated: false };

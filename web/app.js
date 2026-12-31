@@ -7,7 +7,7 @@ import { prepareAttachment, attachmentBudget } from "./imaging.js";
 import { RelayTransport, DemoTransport } from "./transport.js";
 import { FakeWatch } from "./demo.js";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const DEFAULT_RELAY = "https://tether-relay-wy1m.onrender.com"; // Render free web service (relay/)
 const OLD_DEFAULT_RELAYS = ["https://tether-relay.onrender.com"]; // placeholder used before the relay was deployed
 const LS_KEY = "tether.v1";

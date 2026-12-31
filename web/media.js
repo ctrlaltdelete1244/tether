@@ -1,11 +1,15 @@
 // Fetches pictures from the watch (media.request → media.start + binary chunks) and keeps them as object URLs.
 // Nothing is written to disk; the cache lives as long as the tab.
 import { T, Reassembler } from "./protocol.js";
+import { forceGifLoop, sniffMime } from "./imaging.js";
 
 export class Media {
   constructor({ send, canSend, maxActive = 2, timeoutMs = 45000, makeUrl } = {}) {
     this.send = send; this.canSend = canSend; this.maxActive = maxActive; this.timeoutMs = timeoutMs;
-    this.makeUrl = makeUrl || ((bytes, mime) => URL.createObjectURL(new Blob([bytes], { type: mime })));
+    this.makeUrl = makeUrl || ((bytes, mime) => {
+      if (mime === "image/gif" || sniffMime(bytes) === "image/gif") bytes = forceGifLoop(bytes);
+      return URL.createObjectURL(new Blob([bytes], { type: mime }));
+    });
     this.cache = new Map();    // key -> {url, mime, size}
     this.jobs = new Map();     // key -> {partId, variant, promise, resolve, reject, reqId, timer, started}
     this.byReq = new Map();    // reqId -> key
