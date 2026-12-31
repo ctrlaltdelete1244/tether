@@ -1,5 +1,5 @@
 // Client-side state: threads, messages, contacts, pending sends. Pure logic (no DOM) so it can be unit tested in Node.
-import { T, STATUS, phoneKey } from "./protocol.js";
+import { T, STATUS, phoneKey, partsLabel } from "./protocol.js";
 
 const RANK = { sending: -1, queued: 0, sent: 1, delivered: 2 };
 
@@ -56,7 +56,7 @@ export class Store {
     const byId = new Map(list.filter(m => m.id).map(m => [m.id, m]));
     for (const m of incoming) {
       const ex = byId.get(m.id);
-      if (ex) Object.assign(ex, m, { status: better(ex.status, m.status) });
+      if (ex) Object.assign(ex, m, { status: better(ex.status, m.status) }, ex.parts && ex.parts.some(p => p.local) ? { parts: ex.parts } : {});
       else { const n = { ...m, threadId }; list.push(n); byId.set(n.id, n); }
     }
     list.sort((a, b) => a.date - b.date);
@@ -67,7 +67,7 @@ export class Store {
     const t = this.threads.get(threadId); const list = this.messages.get(threadId);
     if (!t || !list || !list.length) return;
     const last = list[list.length - 1];
-    if (!t.date || last.date >= t.date) Object.assign(t, { snippet: last.body, date: last.date, lastDir: last.dir, lastStatus: last.status || null });
+    if (!t.date || last.date >= t.date) Object.assign(t, { snippet: snippetOf(last), date: last.date, lastDir: last.dir, lastStatus: last.status || null });
   }
   _moveThread(fromId, toId) {
     if (fromId === toId) return;
@@ -133,7 +133,7 @@ export class Store {
     if (s.date) local.date = s.date;
     local.status = s.status === STATUS.FAILED ? STATUS.FAILED : better(local.status, s.status);
     local.error = s.status === STATUS.FAILED ? (s.error || { code: "unknown", message: "Not sent" }) : null;
-    if (s.status === STATUS.DELIVERED || s.status === STATUS.FAILED) this.pending.delete(s.clientMsgId);
+    if (s.status === STATUS.DELIVERED || s.status === STATUS.FAILED || (local.parts && s.status === STATUS.SENT)) this.pending.delete(s.clientMsgId);
     this._refreshSnippet(local.threadId);
     const t = this.threads.get(local.threadId);
     if (t && t.lastDir === "out") t.lastStatus = local.status;
@@ -159,6 +159,19 @@ export class Store {
     this.emit("messages", t.id); this.emit("threads");
     return { threadId: t.id, payload: { type: T.SEND, clientMsgId, to: t.address, body } };
   }
+  /**
+   * Adds an outgoing picture message. `attachments` = [{meta, url, mime, width, height}] where meta is the transfer
+   * description (xfer, size, sha256, chunks, mime, name, width, height). Returns the mms.send payload.
+   */
+  addOutgoingMms(to, body, attachments) {
+    const r = this.addOutgoing(to, body || "");
+    const m = this.pending.get(r.payload.clientMsgId);
+    m.parts = attachments.map(a => ({ id: null, local: true, url: a.url, mime: a.mime, width: a.width, height: a.height, size: a.meta.size }));
+    const t = this.threads.get(m.threadId);
+    if (t) t.snippet = snippetOf(m);
+    this.emit("messages", m.threadId); this.emit("threads");
+    return { threadId: m.threadId, msg: m, payload: { type: T.MMS_SEND, clientMsgId: m.clientMsgId, to: m.address, body: body || "", attachments: attachments.map(a => a.meta) } };
+  }
   failLocal(clientMsgId, message) {
     this._status({ clientMsgId, status: STATUS.FAILED, error: { code: "not_connected", message } });
   }
@@ -175,6 +188,13 @@ export class Store {
     this.emit("threads");
     return true;
   }
+}
+
+export function snippetOf(m) {
+  if (!m) return "";
+  const label = partsLabel(m.parts);
+  if (label && m.body) return "📷 " + m.body;
+  return m.body || (label ? "📷 " + label : "");
 }
 
 function better(a, b) {

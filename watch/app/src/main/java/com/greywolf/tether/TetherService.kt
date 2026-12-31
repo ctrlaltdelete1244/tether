@@ -11,6 +11,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
+import android.net.Uri
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -30,6 +32,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -52,6 +56,18 @@ class TetherService : Service() {
     private lateinit var repo: SmsRepo
     var sender: SmsSender? = null
         private set
+    var mms: MmsSender? = null
+        private set
+
+    // Pictures (PROTOCOL.md §5)
+    private val reassembler = Transfers.Reassembler()
+    private class MmsWait(val clientMsgId: String, val to: String, val body: String, val metas: List<JSONObject>) {
+        val got = HashMap<String, ByteArray>(); var timeout: Runnable? = null
+    }
+    private val mmsWaiting = HashMap<String, MmsWait>()
+    private var lastMmsId = 0L
+    private var mmsObserver: ContentObserver? = null
+    private var mmsCheck: Runnable? = null
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -84,6 +100,13 @@ class TetherService : Service() {
         thread = HandlerThread("tether").also { it.start() }
         h = Handler(thread.looper)
         sender = SmsSender(this, repo, h, emit = { send(it, null) }, onSendingState = ::setBlocked, log = ::event)
+        mms = MmsSender(this, repo, { sender!!.smsManager() }, h, emit = { send(it, null) }, log = ::event)
+        h.post {
+            lastMmsId = repo.maxInboxMmsId()
+            // leftover PDU files from a send that never reported back
+            MmsFileProvider.dir(this).listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 86_400_000L) it.delete() }
+        }
+        registerMmsObserver()
         createChannel()
         startFg("Starting…")
         instance = this
@@ -104,6 +127,7 @@ class TetherService : Service() {
         instance = null
         stopped = true
         unregisterNetwork()
+        mmsObserver?.let { try { contentResolver.unregisterContentObserver(it) } catch (e: Exception) { } }
         h.post { stopSocket("bye"); thread.quitSafely() }
         publish("off", "")
         super.onDestroy()
@@ -141,6 +165,7 @@ class TetherService : Service() {
         ws = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { h.post { if (gen == wsGen) onOpened() } }
             override fun onMessage(webSocket: WebSocket, text: String) { h.post { if (gen == wsGen) onFrame(text) } }
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) { val b = bytes.toByteArray(); h.post { if (gen == wsGen) onBinary(b) } }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { h.post { if (gen == wsGen) onLost(code, reason) } }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { h.post { if (gen == wsGen) onLost(-1, t.javaClass.simpleName + (t.message?.let { ": $it" } ?: "")) } }
@@ -208,7 +233,7 @@ class TetherService : Service() {
         if (clients > 0 || uiVisible) return
         idleDisconnect = Runnable {
             idleDisconnect = null
-            if (clients == 0 && !uiVisible && sender?.hasPending() != true && prefs.mode == Prefs.MODE_ON_DEMAND) {
+            if (clients == 0 && !uiVisible && sender?.hasPending() != true && mms?.hasPending() != true && mmsWaiting.isEmpty() && prefs.mode == Prefs.MODE_ON_DEMAND) {
                 stopSocket("idle")
                 publish("idle", "No devices open · next check in 2 min")
                 retry = Runnable { retry = null; connect() }.also { h.postDelayed(it, CHECK_EVERY_MS) }
@@ -273,7 +298,131 @@ class TetherService : Service() {
                 sender?.send(id, m.optString("to"), m.optString("body"))
             }
             "thread.read" -> { /* non-default SMS apps can't mark messages read */ }
+            "mms.send" -> startMms(m, from)
+            "media.request" -> serveMedia(m, from)
             else -> send(err("unknown_type", "The watch doesn't know \"${m.optString("type")}\" (Tether watch ${BuildConfig.VERSION_NAME}).", m.optString("type")), from)
+        }
+    }
+
+    // ---------- pictures: sending (client → watch chunks → MMS) ----------
+    private fun failStatus(clientMsgId: String, code: String, message: String) =
+        send(JSONObject().put("type", "sms.status").put("clientMsgId", clientMsgId).put("status", "failed")
+            .put("error", JSONObject().put("code", code).put("message", message)), null)
+
+    private fun startMms(m: JSONObject, from: String?) {
+        val id = m.optString("clientMsgId")
+        if (id.isEmpty()) { send(err("bad_request", "Missing clientMsgId", "mms.send"), from); return }
+        if (prefs.seenSend(id)) return
+        val arr = m.optJSONArray("attachments") ?: JSONArray()
+        if (arr.length() == 0) { sender?.send(id, m.optString("to"), m.optString("body")); return }
+        if (arr.length() > 6) { failStatus(id, "mms_too_big", "Too many pictures in one message (6 max)."); return }
+        val metas = (0 until arr.length()).map { arr.getJSONObject(it) }
+        if (metas.sumOf { it.optLong("size") } > Transfers.MAX_TRANSFER_BYTES) { failStatus(id, "mms_too_big", "Those pictures are too big for a picture message."); return }
+        val w = MmsWait(id, m.optString("to"), m.optString("body"), metas)
+        mmsWaiting[id] = w
+        w.timeout = Runnable {
+            if (mmsWaiting.remove(id) != null) { metas.forEach { reassembler.drop(it.optString("xfer")) }; failStatus(id, "transfer_failed", "The picture didn't finish reaching the watch. Check the connection and try again.") }
+        }.also { h.postDelayed(it, 120_000) }
+        for (meta in metas) {
+            try {
+                reassembler.expect(Transfers.Meta(meta.optString("xfer"), meta.optInt("size", -1), meta.optString("sha256"), meta.optInt("chunks")))?.let { onTransferDone(it) }
+            } catch (e: Exception) {
+                cancelWait(w); failStatus(id, "transfer_failed", "The picture couldn't be received by the watch (${e.message ?: "bad data"})."); return
+            }
+        }
+    }
+
+    private fun cancelWait(w: MmsWait) {
+        mmsWaiting.remove(w.clientMsgId); w.timeout?.let { h.removeCallbacks(it) }
+        w.metas.forEach { reassembler.drop(it.optString("xfer")) }
+    }
+
+    private fun onBinary(b: ByteArray) {
+        val (_, sealed) = Transfers.unframe(b) ?: return
+        val k = keys ?: return
+        val plain = try { TetherCrypto.openBin(k.encKey, "client", sealed) } catch (e: Exception) { return } // not for us
+        val xfer = try { Transfers.parseChunk(plain).xfer } catch (e: Exception) { return }
+        val done = try { reassembler.add(plain) } catch (e: Exception) {
+            mmsWaiting.values.firstOrNull { w -> w.metas.any { it.optString("xfer") == xfer } }?.let { w ->
+                cancelWait(w); failStatus(w.clientMsgId, "transfer_failed", "The picture arrived damaged. Try sending it again.")
+            }
+            return
+        }
+        if (done != null) onTransferDone(done)
+    }
+
+    private fun onTransferDone(d: Transfers.Done) {
+        val w = mmsWaiting.values.firstOrNull { w -> w.metas.any { it.optString("xfer") == d.meta.xfer } } ?: return
+        w.got[d.meta.xfer] = d.bytes
+        if (w.got.size < w.metas.size) return
+        cancelWait(w)
+        val atts = w.metas.mapIndexed { i, meta ->
+            val bytes = w.got.getValue(meta.optString("xfer"))
+            val mime = sniffImage(bytes) ?: meta.optString("mime").ifEmpty { "image/jpeg" }
+            val ext = when (mime) { "image/gif" -> "gif"; "image/png" -> "png"; else -> "jpg" }
+            val base = meta.optString("name").substringBeforeLast('.').filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(24).ifEmpty { "image$i" }
+            MmsSender.Attachment(mime, "$base.$ext", bytes)
+        }
+        withWakeLock { mms?.send(w.clientMsgId, w.to, w.body, atts) }
+    }
+
+    private fun sniffImage(b: ByteArray): String? = when {
+        b.size > 3 && b[0] == 'G'.code.toByte() && b[1] == 'I'.code.toByte() && b[2] == 'F'.code.toByte() -> "image/gif"
+        b.size > 2 && (b[0].toInt() and 0xFF) == 0xFF && (b[1].toInt() and 0xFF) == 0xD8 -> "image/jpeg"
+        b.size > 4 && (b[0].toInt() and 0xFF) == 0x89 && b[1] == 'P'.code.toByte() -> "image/png"
+        else -> null
+    }
+
+    // ---------- pictures: serving (watch → one client) ----------
+    private fun mediaError(reqId: String, partId: String, code: String, message: String, to: String?) =
+        send(JSONObject().put("type", "media.error").put("reqId", reqId).put("partId", partId).put("code", code).put("message", message), to)
+
+    private fun serveMedia(m: JSONObject, to: String?) {
+        val reqId = m.optString("reqId"); val pid = m.optString("partId"); val variant = m.optString("variant", "thumb")
+        val partId = pid.toLongOrNull() ?: return mediaError(reqId, pid, "not_found", "That picture isn't on the watch.", to)
+        if ((ws?.queueSize() ?: 0) > 6L * 1024 * 1024) return mediaError(reqId, pid, "busy", "The watch is busy sending other pictures. Try again in a moment.", to)
+        val info = repo.partInfo(partId) ?: return mediaError(reqId, pid, "not_found", "That picture isn't on the watch anymore.", to)
+        val raw = repo.readPart(partId) ?: return mediaError(reqId, pid, "unreadable", "The watch couldn't read that picture.", to)
+        var bytes = raw; var mime = info.mime.ifEmpty { sniffImage(raw) ?: "image/jpeg" }
+        var dims = Images.bounds(raw)
+        if (variant == "thumb") {
+            Images.scaledJpeg(raw, 360, 72)?.let { (b, w, hh) -> if (b.size < raw.size) { bytes = b; mime = "image/jpeg"; dims = w to hh } }
+        } else if (!mime.contains("gif") && raw.size > 3 * 1024 * 1024) {
+            Images.scaledJpeg(raw, 1600, 85)?.let { (b, w, hh) -> bytes = b; mime = "image/jpeg"; dims = w to hh }
+        }
+        val prep = Transfers.prepare(bytes)
+        val start = JSONObject().put("type", "media.start").put("reqId", reqId).put("partId", pid).put("variant", variant)
+            .put("xfer", prep.meta.xfer).put("mime", mime).put("size", prep.meta.size).put("sha256", prep.meta.sha256).put("chunks", prep.meta.chunks)
+        dims?.let { (w, hh) -> start.put("width", w).put("height", hh) }
+        send(start, to)
+        for (c in prep.chunks) sendBin(c, to)
+    }
+
+    private fun sendBin(plain: ByteArray, to: String?) {
+        val k = keys ?: return
+        val sock = ws ?: return
+        sock.send(Transfers.frame(to ?: "", TetherCrypto.sealBin(k.encKey, "watch", plain)).toByteString())
+    }
+
+    // ---------- pictures: incoming (Google Messages downloads them into content://mms) ----------
+    private fun registerMmsObserver() {
+        val obs = object : ContentObserver(h) { override fun onChange(selfChange: Boolean) { scheduleMmsCheck(2000, 0) } }
+        try { contentResolver.registerContentObserver(Uri.parse("content://mms"), true, obs); mmsObserver = obs } catch (e: Exception) { }
+    }
+
+    private fun scheduleMmsCheck(delay: Long, attempt: Int) {
+        mmsCheck?.let { h.removeCallbacks(it) }
+        mmsCheck = Runnable { mmsCheck = null; checkNewMms(attempt) }.also { h.postDelayed(it, delay) }
+    }
+
+    private fun checkNewMms(attempt: Int) {
+        for (r in repo.newInboxMms(lastMmsId)) {
+            val msg = repo.mmsJson(r, withSizes = true)
+            if (!msg.has("parts") && msg.optString("body").isEmpty() && attempt < 3) { scheduleMmsCheck(3000, attempt + 1); return } // parts not written yet
+            lastMmsId = maxOf(lastMmsId, r.id)
+            val from = msg.optString("address")
+            event("Picture from ${repo.nameFor(from) ?: from}")
+            if (ws != null) withWakeLock { send(JSONObject().put("type", "sms.incoming").put("message", msg).put("thread", repo.thread(r.threadId, from)), null) }
         }
     }
 
@@ -296,7 +445,8 @@ class TetherService : Service() {
     private fun has(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
     private fun helloAck() = JSONObject().put("type", "hello.ack").put("device", deviceName()).put("appVersion", BuildConfig.VERSION_NAME)
-        .put("perms", perms()).put("mode", prefs.mode).apply { ownNumber()?.let { put("number", it) } }
+        .put("perms", perms()).put("mode", prefs.mode).put("features", JSONArray().put("mms"))
+        .apply { ownNumber()?.let { put("number", it) }; mms?.let { put("mms", it.caps()) } }
 
     private fun watchStatus(): JSONObject {
         val o = JSONObject().put("type", "watch.status")

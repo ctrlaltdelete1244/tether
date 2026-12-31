@@ -1,5 +1,27 @@
 // A fake watch that speaks protocol v1, used by demo mode and the tests. All data is made up (555 numbers).
-import { T, STATUS, ERR, phoneKey } from "./protocol.js";
+import { T, STATUS, ERR, phoneKey, Reassembler, prepareTransfer, DEFAULT_MMS_MAX_BYTES, partsLabel } from "./protocol.js";
+import { GIFEncoder, quantize, applyPalette } from "./vendor/gifenc.esm.js";
+
+/** A small made-up animated GIF (a bouncing teal ball) so the demo has a picture message without shipping files. */
+export function demoGif({ w = 160, h = 120, frames = 12, hue = 0 } = {}) {
+  const enc = GIFEncoder(); let pal = null;
+  for (let f = 0; f < frames; f++) {
+    const px = new Uint8ClampedArray(w * h * 4);
+    const t = f / frames, cx = 20 + t * (w - 40), cy = h - 22 - Math.abs(Math.sin(t * Math.PI * 2)) * (h - 50);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4, d = Math.hypot(x - cx, y - cy);
+      const sky = 40 + y * 0.6;
+      if (d < 14) { px[i] = 45 + hue; px[i + 1] = 212; px[i + 2] = 191; }
+      else if (y > h - 9) { px[i] = 60; px[i + 1] = 70; px[i + 2] = 84; }
+      else { px[i] = 20 + hue / 3; px[i + 1] = 24; px[i + 2] = sky; }
+      px[i + 3] = 255;
+    }
+    if (!pal) pal = quantize(px, 32);
+    enc.writeFrame(applyPalette(px, pal), w, h, { palette: f === 0 ? pal : undefined, delay: 70 });
+  }
+  enc.finish();
+  return enc.bytes();
+}
 
 const MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
@@ -72,6 +94,8 @@ function seed(now) {
     let left = unread;
     for (let i = msgs.length - 1; i >= 0 && left > 0; i--) if (msgs[i].dir === "in") { msgs[i].read = false; left--; }
     for (const m of msgs) if (m.dir === "in" && m.read === undefined) m.read = true;
+    if (name === "Sam Carter") msgs.splice(3, 0, { id: String(id++), threadId, address, body: "us after that last match", date: t(3 * HOUR + 17 * MIN), dir: "in", read: true,
+      parts: [{ id: "demo-gif-1", mime: "image/gif", width: 160, height: 120, size: 9000 }] });
     messages.set(threadId, msgs);
     threads.set(threadId, { id: threadId, address, name: name || null });
   }
@@ -79,16 +103,23 @@ function seed(now) {
 }
 
 export class FakeWatch {
-  constructor({ now = () => Date.now(), timers = globalThis, autoReply = true, speed = 1 } = {}) {
+  constructor({ now = () => Date.now(), timers = globalThis, autoReply = true, speed = 1, mmsMaxBytes = DEFAULT_MMS_MAX_BYTES, mms = true } = {}) {
     this.now = now; this.timers = timers; this.autoReply = autoReply; this.speed = speed;
+    this.mmsMaxBytes = mmsMaxBytes; this.mms = mms;
     Object.assign(this, seed(now()));
-    this.emit = () => {};
+    this.emit = () => {};        // (payload, toClientId?) → client(s)
+    this.emitBinary = () => {};  // (chunkPlain, toClientId?) → client(s)
+    this.media = new Map();      // partId -> {bytes, mime} (lazily made for demo pictures)
+    this.re = new Reassembler();
+    this.mmsWaiting = new Map(); // clientMsgId -> {msg, done:Map(xfer->bytes)}
+    this.sentMms = [];           // what "went out", for tests: {to, body, parts:[{mime, bytes}]}
+    this.mediaRequests = [];
   }
   _later(ms, fn) { this.timers.setTimeout(fn, ms * this.speed); }
   _threadSummary(th) {
     const msgs = this.messages.get(th.id) || [];
     const last = msgs[msgs.length - 1];
-    return { id: th.id, address: th.address, name: th.name, snippet: last ? last.body : "", date: last ? last.date : 0,
+    return { id: th.id, address: th.address, name: th.name, snippet: last ? (last.body || (last.parts ? partsLabel(last.parts) : "")) : "", date: last ? last.date : 0,
       lastDir: last ? last.dir : null, lastStatus: last ? last.status || null : null,
       unread: msgs.filter(m => m.dir === "in" && !m.read).length };
   }
@@ -102,11 +133,12 @@ export class FakeWatch {
     const c = this.contacts.find(c => c.numbers.some(n => phoneKey(n) === k));
     return c ? c.name : null;
   }
-  handle(msg) {
+  handle(msg, from) {
     switch (msg.type) {
       case T.HELLO:
         this.emit({ type: T.HELLO_ACK, device: "Galaxy Watch4 (demo)", appVersion: "demo", number: "+1 218 555 0100",
-          perms: { send: true, read: true, receive: true, contacts: true }, mode: "always" });
+          perms: { send: true, read: true, receive: true, contacts: true }, mode: "always",
+          ...(this.mms ? { features: ["mms"], mms: { maxBytes: this.mmsMaxBytes, source: "demo" } } : {}) }, from);
         this.emit({ type: T.WATCH_STATUS, battery: 64, network: "LTE", sending: "ok" });
         break;
       case T.SYNC_REQUEST: {
@@ -130,6 +162,8 @@ export class FakeWatch {
         for (const m of this.messages.get(msg.threadId) || []) m.read = true;
         break;
       case T.SEND: this._send(msg); break;
+      case T.MMS_SEND: this._mmsSend(msg); break;
+      case T.MEDIA_REQUEST: this._media(msg, from); break;
       default:
         this.emit({ type: T.ERROR, code: "unknown_type", message: `Unknown message type ${msg.type}`, ref: msg.type });
     }
@@ -166,6 +200,75 @@ export class FakeWatch {
         }
       });
     });
+  }
+  // ---------- pictures ----------
+  async handleBinary(plain) {
+    const done = await this.re.add(plain).catch(() => null);
+    if (done) this._xferDone(done);
+  }
+  async _mmsSend(msg) {
+    const atts = msg.attachments || [];
+    if (!atts.length) return this._send(msg);
+    const total = atts.reduce((n, a) => n + (a.size || 0), 0);
+    if (total > this.mmsMaxBytes) {
+      this.emit({ type: T.STATUS, clientMsgId: msg.clientMsgId, status: STATUS.FAILED, error: { code: ERR.MMS_TOO_BIG, message: `The pictures are ${Math.round(total / 1024)} KB; the carrier allows ${Math.round(this.mmsMaxBytes / 1024)} KB.` } });
+      return;
+    }
+    const w = { msg, done: new Map() };
+    this.mmsWaiting.set(msg.clientMsgId, w);
+    for (const a of atts) { const d = await this.re.expect({ ...a, clientMsgId: msg.clientMsgId }).catch(() => null); if (d) this._xferDone(d); }
+  }
+  _xferDone({ meta, bytes }) {
+    for (const w of this.mmsWaiting.values()) {
+      if (!w.msg.attachments.some(a => a.xfer === meta.xfer)) continue;
+      w.done.set(meta.xfer, bytes);
+      if (w.done.size === w.msg.attachments.length) { this.mmsWaiting.delete(w.msg.clientMsgId); this._mmsGo(w); }
+      return;
+    }
+  }
+  _mmsGo({ msg, done }) {
+    const { clientMsgId, to, body } = msg;
+    let th = this._findThreadByAddress(to);
+    if (!th) { th = { id: String(this.nextTid++), address: to, name: this._nameFor(to) }; this.threads.set(th.id, th); this.messages.set(th.id, []); }
+    const parts = msg.attachments.map((a, i) => {
+      const id = "p" + (this.nextId) + "_" + i;
+      this.media.set(id, { bytes: done.get(a.xfer), mime: a.mime });
+      return { id, mime: a.mime, size: a.size, width: a.width, height: a.height };
+    });
+    const m = { id: "mms:" + (this.nextId++), threadId: th.id, address: th.address, body: body || "", date: this.now(), dir: "out", status: STATUS.QUEUED, read: true, parts };
+    this.messages.get(th.id).push(m);
+    this.sentMms.push({ to, body, parts: msg.attachments.map(a => ({ mime: a.mime, bytes: done.get(a.xfer) })) });
+    this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.QUEUED, date: m.date, thread: this._threadSummary(th) });
+    const fails = phoneKey(to).endsWith("0000");
+    this._later(900, () => {
+      if (fails) {
+        m.status = STATUS.FAILED; m.error = { code: ERR.MMS_NO_DATA, message: "The watch couldn't reach the carrier's picture-message server (mobile data off?)." };
+        this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.FAILED, error: m.error });
+        return;
+      }
+      m.status = STATUS.SENT;
+      this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.SENT });
+      if (this.autoReply && th.name && REPLIES[th.name]) this._later(2500, () => this.receiveMms(th.address, "haha 😂", [{ bytes: demoGif({ hue: 120 }), mime: "image/gif", width: 160, height: 120 }]));
+    });
+  }
+  async _media({ reqId, partId, variant }, from) {
+    this.mediaRequests.push({ partId, variant });
+    let e = this.media.get(partId);
+    if (!e && partId === "demo-gif-1") { e = { bytes: demoGif(), mime: "image/gif" }; this.media.set(partId, e); }
+    if (!e) { this.emit({ type: T.MEDIA_ERROR, reqId, partId, code: "not_found", message: "That picture isn't on the watch anymore." }, from); return; }
+    const { meta, chunks } = await prepareTransfer(e.bytes, { reqId, partId, variant, mime: e.mime });
+    this.emit({ type: T.MEDIA_START, ...meta }, from);
+    for (const c of chunks) await this.emitBinary(c, from);
+  }
+  /** Simulate an incoming picture message. parts: [{bytes, mime, width?, height?}] */
+  receiveMms(address, body, parts) {
+    let th = this._findThreadByAddress(address);
+    if (!th) { th = { id: String(this.nextTid++), address, name: this._nameFor(address) }; this.threads.set(th.id, th); this.messages.set(th.id, []); }
+    const n = this.nextId++;
+    const ps = parts.map((p, i) => { const id = `in${n}_${i}`; this.media.set(id, { bytes: p.bytes, mime: p.mime }); return { id, mime: p.mime, size: p.bytes.length, width: p.width, height: p.height }; });
+    const m = { id: "mms:" + n, threadId: th.id, address: th.address, body: body || "", date: this.now(), dir: "in", read: false, parts: ps };
+    this.messages.get(th.id).push(m);
+    this.emit({ type: T.INCOMING, message: { ...m }, thread: this._threadSummary(th) });
   }
   /** Simulate an incoming SMS. */
   receive(address, body) {

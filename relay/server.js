@@ -1,9 +1,29 @@
-// Tether relay (PROTOCOL.md v1). Pure pass-through: rooms of one watch + up to 8 clients, keyed by roomId.
+// Tether relay (PROTOCOL.md v1 + binary frames). Pure pass-through: rooms of one watch + up to 8 clients, keyed by roomId.
 // It never logs or stores frame contents; it can't read them (frames are AES-GCM sealed with a key it never sees).
+// Binary frames (pictures/GIFs, PROTOCOL.md §5) carry a small routing header the relay rewrites; the rest is sealed.
 import http from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 
-export const LIMITS = { maxClients: 8, maxPayload: 256 * 1024, rateFrames: 50, rateWindowMs: 10_000, idleMs: 70_000, heartbeatMs: 25_000 };
+export const LIMITS = {
+  maxClients: 8, maxPayload: 256 * 1024, rateFrames: 240, rateBytes: 16 * 1024 * 1024, rateWindowMs: 10_000,
+  idleMs: 70_000, heartbeatMs: 25_000,
+};
+export const FEATURES = ["bin"];
+const BIN_MAGIC = 0x01;
+
+/** Binary frame: [0x01][n][n bytes route id][sealed body]. Returns {route, body} or null. */
+export function parseBin(buf) {
+  if (!buf || buf.length < 2 || buf[0] !== BIN_MAGIC) return null;
+  const n = buf[1];
+  if (n > 64 || buf.length < 2 + n + 12 + 16) return null;
+  return { route: buf.subarray(2, 2 + n).toString("latin1"), body: buf.subarray(2 + n) };
+}
+export function makeBin(route, body) {
+  const r = Buffer.from(route || "", "latin1");
+  const out = Buffer.allocUnsafe(2 + r.length + body.length);
+  out[0] = BIN_MAGIC; out[1] = r.length; r.copy(out, 2); body.copy ? body.copy(out, 2 + r.length) : out.set(body, 2 + r.length);
+  return out;
+}
 
 export function createRelay({ limits = LIMITS, log = console.log } = {}) {
   const L = { ...LIMITS, ...limits };
@@ -21,7 +41,7 @@ export function createRelay({ limits = LIMITS, log = console.log } = {}) {
     }
     if (u.pathname === "/") {
       res.writeHead(200, { ...cors, "content-type": "text/plain" });
-      return res.end(`Tether relay v1 — up ${Math.round((Date.now() - started) / 1000)} s, ${rooms.size} rooms. See PROTOCOL.md.\n`);
+      return res.end(`Tether relay v1 (+bin) — up ${Math.round((Date.now() - started) / 1000)} s, ${rooms.size} rooms. See PROTOCOL.md.\n`);
     }
     res.writeHead(404, cors); res.end("not found");
   });
@@ -35,6 +55,7 @@ export function createRelay({ limits = LIMITS, log = console.log } = {}) {
 
   const room = (id) => { if (!rooms.has(id)) rooms.set(id, { watch: null, clients: new Map() }); return rooms.get(id); };
   const sendJ = (ws, o) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o)); };
+  const sendB = (ws, buf) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(buf, { binary: true }); };
 
   wss.on("connection", (ws, req) => {
     counters.connections++;
@@ -52,7 +73,7 @@ export function createRelay({ limits = LIMITS, log = console.log } = {}) {
     if (role === "watch") {
       if (r.watch) r.watch.close(4002, "replaced");
       r.watch = ws;
-      sendJ(ws, { t: "relay", ev: "hello", clients: r.clients.size });
+      sendJ(ws, { t: "relay", ev: "hello", clients: r.clients.size, features: FEATURES });
       for (const c of r.clients.values()) sendJ(c, { t: "relay", ev: "peer", role: "watch", online: true });
     } else {
       if (r.clients.size >= L.maxClients && !r.clients.has(id)) {
@@ -62,16 +83,25 @@ export function createRelay({ limits = LIMITS, log = console.log } = {}) {
       }
       const old = r.clients.get(id); if (old) old.close(4002, "replaced");
       r.clients.set(id, ws);
-      sendJ(ws, { t: "relay", ev: "hello", watch: !!r.watch });
+      sendJ(ws, { t: "relay", ev: "hello", watch: !!r.watch, features: FEATURES });
       sendJ(r.watch, { t: "relay", ev: "peer", role: "client", id, online: true, clients: r.clients.size });
     }
 
-    let windowStart = Date.now(), frames = 0;
+    let windowStart = Date.now(), frames = 0, bytes = 0;
     ws.on("message", (data, isBinary) => {
       ws.lastSeen = Date.now(); ws.isAlive = true;
-      if (Date.now() - windowStart > L.rateWindowMs) { windowStart = Date.now(); frames = 0; }
-      if (++frames > L.rateFrames) { sendJ(ws, { t: "relay", ev: "error", code: "rate_limited", message: "Too many messages, slow down" }); return ws.close(4008, "rate_limited"); }
-      if (isBinary) return;
+      if (Date.now() - windowStart > L.rateWindowMs) { windowStart = Date.now(); frames = 0; bytes = 0; }
+      bytes += data.length || 0;
+      if (++frames > L.rateFrames || bytes > L.rateBytes) { sendJ(ws, { t: "relay", ev: "error", code: "rate_limited", message: "Too many messages, slow down" }); return ws.close(4008, "rate_limited"); }
+      if (isBinary) {
+        const b = parseBin(Buffer.isBuffer(data) ? data : Buffer.concat(data));
+        if (!b) return;
+        counters.forwarded++;
+        if (role === "client") sendB(r.watch, makeBin(id, b.body));
+        else if (b.route) sendB(r.clients.get(b.route), makeBin("", b.body));
+        else { const out = makeBin("", b.body); for (const c of r.clients.values()) sendB(c, out); }
+        return;
+      }
       let f; try { f = JSON.parse(data.toString()); } catch { return; }
       if (!f || typeof f !== "object") return;
       if (f.t === "ping") return sendJ(ws, { t: "pong" });

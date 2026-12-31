@@ -1,4 +1,4 @@
-# Tether protocol v1
+# Tether protocol v1 (+ pictures, §5)
 
 How the watch app, the relay and the web client talk. The web client (`web/`) implements the client side today;
 `test/mock-relay.mjs` is a working reference for the relay side and a Node fake watch. The real relay (`relay/`) and the
@@ -40,8 +40,8 @@ WebSocket: `wss://<relay>/ws?v=1&role=<watch|client>&room=<roomId>[&id=<clientId
 ### Relay control frames (plaintext, relay → peer)
 | Frame | Sent to | Meaning |
 |---|---|---|
-| `{"t":"relay","ev":"hello","watch":bool}` | client, on connect | whether the watch is in the room now |
-| `{"t":"relay","ev":"hello","clients":n}` | watch, on connect | how many clients are connected |
+| `{"t":"relay","ev":"hello","watch":bool,"features":["bin"]}` | client, on connect | whether the watch is in the room now; `features` includes `"bin"` when the relay forwards binary frames (§5) |
+| `{"t":"relay","ev":"hello","clients":n,"features":["bin"]}` | watch, on connect | how many clients are connected |
 | `{"t":"relay","ev":"peer","role":"watch","online":bool}` | clients | watch joined / left |
 | `{"t":"relay","ev":"peer","role":"client","id":"…","online":bool,"clients":n}` | watch | a client joined / left (lets an on-demand watch drop the socket when `clients` hits 0) |
 | `{"t":"relay","ev":"error","code":"…","message":"…"}` | either | sent just before a 4001/4003 close |
@@ -61,14 +61,15 @@ WebSocket: `wss://<relay>/ws?v=1&role=<watch|client>&room=<roomId>[&id=<clientId
 * "Rejects unpaired connections" means it rejects badly formed pairing parameters (4001), and a client in a room with no
   watch just waits (`watch:false`) and receives nothing. A party without the code can't decrypt or forge frames, so there's
   nothing to gain from joining a room. Rooms are dropped when empty, so a relay restart or Render sleep loses nothing.
-* Per-socket rate limit (suggested: 50 frames per 10 s, then close 4008).
+* Per-socket rate limit: 240 frames **and** 16 MiB per 10 s, then close 4008 (text and binary frames both count).
 
 ## 3. App messages (inside the encrypted payload)
 
 JSON objects with a `type`. Timestamps are Unix ms. Phone numbers are strings exactly as Android stores them.
 
 Thread = `{id, address, name|null, snippet, date, unread, lastDir:"in"|"out", lastStatus}`
-Message = `{id, threadId, address, body, date, dir:"in"|"out", status?, error?, read?}`
+Message = `{id, threadId, address, body, date, dir:"in"|"out", status?, error?, read?, kind?:"mms", parts?:[Part]}`
+Part = `{id, mime, name?, size?, width?, height?}` (a picture in a picture message; fetch it with `media.request`). MMS message ids are `"mms:<row id>"`.
 
 ### Client → watch
 | type | fields | watch replies with |
@@ -79,11 +80,13 @@ Message = `{id, threadId, address, body, date, dir:"in"|"out", status?, error?, 
 | `contacts.request` | — | `contacts` |
 | `sms.send` | `clientMsgId, to, body` | a series of `sms.status` |
 | `thread.read` | `threadId` | nothing (the watch may mark the SMS read if it can; non-default SMS apps usually can't write) |
+| `mms.send` | `clientMsgId, to, body, attachments:[{xfer, mime, size, sha256, chunks, name?, width?, height?}]` + binary chunks (§5) | `sms.status`: `queued` → `sent` \| `failed` |
+| `media.request` | `reqId, partId, variant:"thumb"\|"full"` | `media.start` + binary chunks to that client, or `media.error` |
 
 ### Watch → client(s)
 | type | fields |
 |---|---|
-| `hello.ack` | `device, appVersion, number?, perms:{send,read,receive,contacts}, mode:"always"|"on_demand"` |
+| `hello.ack` | `device, appVersion, number?, perms:{send,read,receive,contacts}, mode:"always"|"on_demand", features?:["mms"], mms?:{maxBytes, maxWidth?, maxHeight?, source:"carrier"\|"default", enabled}` |
 | `watch.status` | `battery?, network?, sending:"ok"|"blocked", detail?` (send again whenever it changes) |
 | `sync` | `threads:[Thread]` newest first |
 | `thread` | `threadId, messages:[Message], hasMore` |
@@ -91,6 +94,8 @@ Message = `{id, threadId, address, body, date, dir:"in"|"out", status?, error?, 
 | `sms.status` | `clientMsgId, threadId, msgId, status:"queued"|"sent"|"delivered"|"failed", error?:{code,message}, date?, thread?` |
 | `sms.incoming` | `message: Message, thread: Thread` |
 | `error` | `code, message, ref?` |
+| `media.start` | `reqId, partId, variant, xfer, mime, size, sha256, chunks, width?, height?` |
+| `media.error` | `reqId, partId, code, message` |
 
 Send flow: the client shows the text as *sending* → the watch answers `queued` right away, with the Android
 `threadId` (`Telephony.Threads.getOrCreateThreadId`) and the row id it wrote to the Sent box → `sent` when the
@@ -100,11 +105,57 @@ A text to a number with no thread is shown under a provisional id `new:<digits>`
 
 Error codes (`error.code`): `no_permission`, `generic_failure`, `no_service`, `radio_off`, `null_pdu`, `limit_exceeded`,
 `blocked_by_oem` (a `SecurityException` while permissions are granted — how a Samsung block would most likely show up),
-`bad_number`, `timeout` (no sent callback in 60 s). `message` is shown to the user word for word, so make it plain English.
+`bad_number`, `timeout` (no sent callback in 60 s; 3 min for MMS), and for pictures `mms_too_big`, `mms_unsupported`,
+`mms_no_data` (MMS needs the watch's mobile data), `transfer_failed` (the picture didn't fully reach the watch).
+`message` is shown to the user word for word, so make it plain English.
 
 ## 4. Not in v1
-* Picture/group MMS (incoming MMS may show up as a thread with an empty snippet; sending is SMS only).
+* Group MMS, video/audio attachments (shown as a note), picture messages to more than one person.
 * Waking a sleeping watch from the browser. `on_demand` mode needs either a periodic check on the watch or push (FCM);
   for v1 the watch is either always connected or connected while its app is open.
 * Forward secrecy / key rotation beyond "New code", and replay protection (a relay could replay an old encrypted frame;
   `clientMsgId` dedupe on the watch limits the harm to re-sending the same text, so the watch must ignore a repeated `clientMsgId`).
+
+## 5. Pictures and GIFs (MMS) — added Dec 30, 2026 (web 0.3.0, watch 1.1.0)
+
+Pictures travel as **E2E-encrypted binary WebSocket frames** next to the JSON frames. Old peers ignore them: a 1.0.0 watch
+doesn't list `"mms"` in `hello.ack.features`, so the web client won't offer to send; a relay without `"bin"` in its hello
+drops binary frames, so the client says the relay needs an update.
+
+### Binary frame (what the relay sees)
+```
+[0x01][n][n bytes route id (ASCII)][12-byte IV][AES-256-GCM ciphertext + 16-byte tag]
+```
+* route: watch → relay = the target `clientId` (empty = every client); relay → watch = the sender's `clientId` (the relay
+  overwrites whatever the client put there); client → relay and relay → client = empty.
+* Sealed with the same `encKey`, a random IV per frame, AAD = `"tether/v1:bin:" + senderRole`.
+* Max frame 256 KiB (relay `maxPayload`). The relay never parses past the route header and stores nothing.
+
+### Chunk (the sealed plaintext)
+```
+[16-byte transfer id][u32 BE chunk index][u32 BE total chunks][data ≤ 64 KiB]
+```
+A file is split into 64 KiB chunks. Its JSON announcement carries `xfer` (the transfer id as 32 hex chars), `size`,
+`sha256` (hex of the whole file) and `chunks`. The receiver reassembles in any order (chunks may arrive before the JSON),
+checks size + SHA-256, and drops incomplete transfers after 120 s. Caps: 8 MiB per transfer.
+
+### Sending a picture message
+1. The web client shrinks each picture **in the browser** to fit the carrier limit from `hello.ack.mms.maxBytes`
+   (300 KB when the watch can't read it): photos → JPEG (resize + quality steps); **GIFs stay animated** (resize → fewer
+   colours → drop frames, keeping total duration; vendored gifenc + omggif, no CDN). Only if a GIF can't fit animated is
+   a still JPEG frame sent, and the user is told. Budget per picture = `(maxBytes − 3 KB − caption − 600 B × n) / n`.
+2. Client sends `mms.send {clientMsgId, to, body, attachments:[meta…]}` then every chunk as a binary frame.
+3. The watch reassembles, builds an **m-send-req PDU** (multipart/related: SMIL + pictures + UTF-8 text caption),
+   writes it to its cache, and calls `SmsManager.sendMultimediaMessage` with a content:// Uri from its own provider.
+   It answers `sms.status queued` (with `threadId`), then `sent` on `RESULT_OK` or `failed` with an MMS error. MMS has no
+   delivery reports here, so `sent` is final. If the PDU is bigger than the carrier limit (+5%) it fails with `mms_too_big`.
+   The same `clientMsgId` dedupe as SMS applies.
+
+### Receiving and history
+* The watch reads MMS from `content://mms` (Google Messages, the default SMS app, downloads them) and merges them with
+  SMS in `sync` / `thread`. A not-yet-downloaded MMS (m-type 130) shows as a note.
+* New downloaded inbox MMS are spotted with a ContentObserver on `content://mms` and pushed as `sms.incoming` with `parts`.
+* Pictures are fetched on demand: `media.request {reqId, partId, variant}`. `thumb` = JPEG ≤ 360 px (first frame for a GIF),
+  `full` = the original bytes (photos over 3 MB are scaled to 1600 px JPEG). The watch answers `media.start` (targeted with
+  `to`) followed by the chunks, routed to that client only. The web client keeps two requests in flight, loads live incoming
+  pictures and small parts (≤ 100 KB) full size, older ones as thumbnails, and full size on tap.

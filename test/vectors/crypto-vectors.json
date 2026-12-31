@@ -53,5 +53,35 @@
       "plaintext": "{\"type\":\"sync\",\"threads\":[]}",
       "ctB64": "AVo72xpYxbinbCdjjm6W/Ubx1YLaAQmD3Jb0Mkg1xy+thE+vBfTqMl+/iCo="
     }
-  ]
+  ],
+  "bin": [
+    {
+      "code": "7K2M-9QXA-4TPD",
+      "role": "watch",
+      "route": "c_laptop1",
+      "xfer": "00112233445566778899aabbccddeeff",
+      "index": 0,
+      "total": 3,
+      "dataHex": "47494638396101000100",
+      "chunkHex": "00112233445566778899aabbccddeeff000000000000000347494638396101000100",
+      "frameHex": "0109635f6c6170746f70310c0b0a0908070605040302015bbf6b4b954ca72ef29c7bfc61c0b878cdf32dd5b8ef8997facfc6596e7bb00725de90ea3e6fc54f53e8c3d91369a8c9fa4b"
+    },
+    {
+      "code": "test-wxyz-0001",
+      "role": "client",
+      "route": "",
+      "xfer": "ffeeddccbbaa99887766554433221100",
+      "index": 2,
+      "total": 3,
+      "dataHex": "ffd8ffe000104a464946",
+      "chunkHex": "ffeeddccbbaa998877665544332211000000000200000003ffd8ffe000104a464946",
+      "frameHex": "0100101112131415161718191a1b7e7bf4a72f09d337b426a1685d36d5f78546c78e776e4cdf2de54f5f9a4aabcaf5d1c61c9d9345f01ecf3426b33cf3f6190c"
+    }
+  ],
+  "transfer": {
+    "pattern": "byte[i] = (i*7+3) & 255",
+    "size": 132072,
+    "chunks": 3,
+    "sha256": "4cb0e638642834d3d918163fd5258db319366ad516ff6e14c0b4b8baac489bbe"
+  }
 }

@@ -5,11 +5,12 @@ import assert from "node:assert/strict";
 import { WebSocket } from "ws";
 import { createRelay } from "../relay/server.js";
 import { startFakeWatch } from "./mock-relay.mjs";
-import { deriveKeys, seal, open, T } from "../web/protocol.js";
+import { deriveKeys, seal, open, T, sealBin, openBin, parseBin, prepareTransfer, Reassembler, STATUS } from "../web/protocol.js";
+import { makeAnimatedGif } from "./gif-fixtures.mjs";
 
 function client(url) {
   const ws = new WebSocket(url); const inbox = []; const waiters = [];
-  ws.on("message", (d) => { inbox.push(JSON.parse(d.toString())); waiters.splice(0).forEach(w => w()); });
+  ws.on("message", (d, isBinary) => { inbox.push(isBinary ? { bin: new Uint8Array(d) } : JSON.parse(d.toString())); waiters.splice(0).forEach(w => w()); });
   ws.on("error", () => {});
   const next = async (pred, ms = 4000) => {
     const end = Date.now() + ms;
@@ -45,7 +46,7 @@ test("real relay: pairing, sealed forwarding, presence, targeted replies", async
   const keys = await deriveKeys(code);
   const c = client(`${base}/ws?v=1&role=client&room=${keys.roomId}&id=c_${rnd()}1`);
   await c.ready;
-  assert.deepEqual(await c.next(f => f.ev === "hello"), { t: "relay", ev: "hello", watch: false });
+  assert.deepEqual(await c.next(f => f.ev === "hello"), { t: "relay", ev: "hello", watch: false, features: ["bin"] });
 
   const w = await startFakeWatch({ relay: base, pairCode: code, speed: 0.01 });
   t.after(() => w.close());
@@ -109,4 +110,78 @@ test("real relay: rate limit closes with 4008; frames are never readable by the 
   await c.ready;
   for (let i = 0; i < 7; i++) c.ws.send('{"t":"ping"}');
   assert.equal((await c.closed).code, 4008);
+});
+
+test("real relay: binary frames are routed (from/to rewritten) and never readable", async (t) => {
+  const base = await relayBase(t);
+  const keys = await deriveKeys(`${rnd()}-${rnd()}-${rnd()}`);
+  const w = client(`${base}/ws?v=1&role=watch&room=${keys.roomId}`); await w.ready;
+  assert.deepEqual((await w.next(f => f.ev === "hello")).features, ["bin"]);
+  const ids = [`b1_${rnd()}`, `b2_${rnd()}`];
+  const c1 = client(`${base}/ws?v=1&role=client&room=${keys.roomId}&id=${ids[0]}`), c2 = client(`${base}/ws?v=1&role=client&room=${keys.roomId}&id=${ids[1]}`);
+  await c1.ready; await c2.ready;
+  await c1.next(f => f.ev === "hello"); await c2.next(f => f.ev === "hello");
+  const plain = new Uint8Array(70000).fill(7);
+  // client → watch: relay stamps the sender's id as the route
+  c1.ws.send(await sealBin(keys.key, "client", plain, "spoofed-route"));
+  const got = await w.next(f => f.bin);
+  assert.equal(parseBin(got.bin).route, ids[0]);
+  assert.deepEqual(Buffer.from(await openBin(keys.key, "client", got.bin)), Buffer.from(plain));
+  // watch → one client
+  w.ws.send(await sealBin(keys.key, "watch", new Uint8Array([1, 2, 3]), ids[1]));
+  const g2 = await c2.next(f => f.bin);
+  assert.equal(parseBin(g2.bin).route, "");
+  assert.deepEqual([...await openBin(keys.key, "watch", g2.bin)], [1, 2, 3]);
+  await assert.rejects(c1.next(f => f.bin, 300), "only the addressed client");
+  // watch → everyone
+  w.ws.send(await sealBin(keys.key, "watch", new Uint8Array([4]), ""));
+  await c1.next(f => f.bin); await c2.next(f => f.bin);
+  // garbage binary is dropped, connection stays up
+  c1.ws.send(Buffer.from([9, 9, 9, 9]));
+  c1.ws.send('{"t":"ping"}'); await c1.next(f => f.t === "pong");
+  for (const c of [w, c1, c2]) c.ws.terminate();
+});
+
+test("real relay: byte-rate limit closes with 4008", async (t) => {
+  const base = await relayBase(t, { rateBytes: 200 * 1024, rateWindowMs: 10_000 });
+  const room = (await deriveKeys(`${rnd()}-${rnd()}-${rnd()}`)).roomId;
+  const c = client(`${base}/ws?v=1&role=client&room=${room}&id=bytes_1`); await c.ready;
+  const blob = Buffer.concat([Buffer.from([1, 0]), Buffer.alloc(100 * 1024, 1)]);
+  for (let i = 0; i < 3; i++) c.ws.send(blob);
+  assert.equal((await c.closed).code, 4008);
+});
+
+test("real relay: send + receive an animated GIF end to end with the fake watch", async (t) => {
+  const base = await relayBase(t);
+  const code = `${rnd()}-${rnd()}-${rnd()}`; const keys = await deriveKeys(code);
+  const w = await startFakeWatch({ relay: base, pairCode: code, speed: 0.01, autoReply: false });
+  t.after(() => w.close());
+  const cid = `g_${rnd()}`;
+  const c = client(`${base}/ws?v=1&role=client&room=${keys.roomId}&id=${cid}`); await c.ready;
+  await c.next(f => f.ev === "hello" && f.watch === true);
+  const sendJ = async (p) => c.ws.send(JSON.stringify(await seal(keys.key, "client", p)));
+  const nextMsg = async (pred, ms) => { for (;;) { const m = await open(keys.key, "watch", await c.next(f => f.t === "msg", ms)); if (pred(m)) return m; } };
+  await sendJ({ type: T.HELLO, clientId: cid, app: "test", version: "0" });
+  assert.deepEqual((await nextMsg(m => m.type === T.HELLO_ACK)).features, ["mms"]);
+  // send: request, then sealed chunks
+  const gif = makeAnimatedGif({ w: 200, h: 150, frames: 8, noise: 40 });
+  const { meta, chunks } = await prepareTransfer(gif, { mime: "image/gif", width: 200, height: 150 });
+  assert.ok(chunks.length >= 2, "multi-chunk: " + chunks.length);
+  await sendJ({ type: T.MMS_SEND, clientMsgId: "g1", to: "+12185550142", body: "gif!", attachments: [meta] });
+  for (const ch of chunks) c.ws.send(await sealBin(keys.key, "client", ch));
+  const st = []; while (!st.includes(STATUS.SENT)) { const m = await nextMsg(m => m.type === T.STATUS); st.push(m.status); }
+  assert.deepEqual(st, ["queued", "sent"]);
+  assert.deepEqual(Buffer.from(w.watch.sentMms[0].parts[0].bytes), Buffer.from(gif));
+  // receive: incoming MMS, then media.request → media.start + binary chunks addressed to this client
+  w.watch.receiveMms("+12185550177", "", [{ bytes: gif, mime: "image/gif", width: 200, height: 150 }]);
+  const inc = await nextMsg(m => m.type === T.INCOMING);
+  const part = inc.message.parts[0];
+  await sendJ({ type: T.MEDIA_REQUEST, reqId: "q1", partId: part.id, variant: "full" });
+  const start = await nextMsg(m => m.type === T.MEDIA_START);
+  assert.equal(start.reqId, "q1"); assert.equal(start.mime, "image/gif");
+  const re = new Reassembler(); await re.expect(start);
+  let done = null;
+  while (!done) { const b = await c.next(f => f.bin); done = await re.add(await openBin(keys.key, "watch", b.bin)); }
+  assert.deepEqual(Buffer.from(done.bytes), Buffer.from(gif));
+  c.ws.terminate();
 });

@@ -7,12 +7,12 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
-import { deriveKeys, seal, open } from "../web/protocol.js";
+import { deriveKeys, seal, open, sealBin, openBin, parseBin } from "../web/protocol.js";
 import { FakeWatch } from "../web/demo.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const WEB = path.join(here, "..", "web");
-const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json" };
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json", ".gif": "image/gif", ".jpg": "image/jpeg" };
 
 export function startRelay({ port = 0, serveWeb = true } = {}) {
   const rooms = new Map(); // roomId -> {watch: ws|null, clients: Map<id, ws>}
@@ -39,16 +39,27 @@ export function startRelay({ port = 0, serveWeb = true } = {}) {
     if (role === "watch") {
       if (r.watch) r.watch.close(4002, "replaced");
       r.watch = ws;
-      sendJ(ws, { t: "relay", ev: "hello", clients: r.clients.size });
+      sendJ(ws, { t: "relay", ev: "hello", clients: r.clients.size, features: ["bin"] });
       for (const c of r.clients.values()) sendJ(c, { t: "relay", ev: "peer", role: "watch", online: true });
     } else {
       if (r.clients.size >= 8 && !r.clients.has(id)) { sendJ(ws, { t: "relay", ev: "error", code: "room_full" }); return ws.close(4003, "room_full"); }
       const old = r.clients.get(id); if (old) old.close(4002, "replaced");
       r.clients.set(id, ws);
-      sendJ(ws, { t: "relay", ev: "hello", watch: !!r.watch });
+      sendJ(ws, { t: "relay", ev: "hello", watch: !!r.watch, features: ["bin"] });
       sendJ(r.watch, { t: "relay", ev: "peer", role: "client", id, online: true, clients: r.clients.size });
     }
-    ws.on("message", (data) => {
+    const sendB = (to, buf) => to && to.readyState === WebSocket.OPEN && to.send(buf, { binary: true });
+    const mkBin = (route, body) => { const r = Buffer.from(route); return Buffer.concat([Buffer.from([1, r.length]), r, Buffer.from(body)]); };
+    ws.on("message", (data, isBinary) => {
+      if (isBinary) {
+        stats.seen.push(data.toString("latin1")); stats.binary = (stats.binary || 0) + 1;
+        const b = parseBin(new Uint8Array(data)); if (!b) return;
+        stats.forwarded++;
+        if (role === "client") sendB(r.watch, mkBin(id, b.body));
+        else if (b.route) sendB(r.clients.get(b.route), mkBin("", b.body));
+        else for (const c of r.clients.values()) sendB(c, mkBin("", b.body));
+        return;
+      }
       const raw = data.toString(); stats.seen.push(raw);
       let f; try { f = JSON.parse(raw); } catch { return; }
       if (f.t === "ping") return sendJ(ws, { t: "pong" });
@@ -68,15 +79,20 @@ export function startRelay({ port = 0, serveWeb = true } = {}) {
 }
 
 /** A Node "watch" that joins the relay and answers with FakeWatch data. */
-export async function startFakeWatch({ relay, pairCode, speed = 1 }) {
+export async function startFakeWatch({ relay, pairCode, speed = 1, ...opts }) {
   const keys = await deriveKeys(pairCode);
-  const watch = new FakeWatch({ speed });
+  const watch = new FakeWatch({ speed, ...opts });
   const ws = new WebSocket(`${relay}/ws?v=1&role=watch&room=${keys.roomId}`);
-  watch.emit = async (p) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(await seal(keys.key, "watch", p))); };
-  ws.on("message", async (data) => {
+  watch.emit = async (p, to) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ ...(await seal(keys.key, "watch", p)), ...(to ? { to } : {}) })); };
+  watch.emitBinary = async (plain, to) => { if (ws.readyState === WebSocket.OPEN) ws.send(await sealBin(keys.key, "watch", plain, to || "")); };
+  ws.on("message", async (data, isBinary) => {
+    if (isBinary) {
+      try { await watch.handleBinary(await openBin(keys.key, "client", new Uint8Array(data))); } catch { /* not ours */ }
+      return;
+    }
     const f = JSON.parse(data.toString());
     if (f.t !== "msg") return;
-    try { watch.handle(await open(keys.key, "client", f)); } catch { /* not for us / wrong key: ignore */ }
+    try { watch.handle(await open(keys.key, "client", f), f.from); } catch { /* not for us / wrong key: ignore */ }
   });
   await new Promise((r, j) => { ws.once("open", r); ws.once("error", j); });
   return { watch, ws, keys, close: () => ws.close() };

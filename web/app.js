@@ -1,10 +1,13 @@
 // Tether web client — UI. State lives in store.js, wire format in protocol.js, connections in transport.js.
-import { T, STATUS, deriveKeys, importKeyB64, normalizePairCode, formatPairCode, generatePairCode, smsSegments, phoneKey, looksLikePhone } from "./protocol.js";
+import { T, STATUS, deriveKeys, importKeyB64, normalizePairCode, formatPairCode, generatePairCode, smsSegments, phoneKey, looksLikePhone,
+  prepareTransfer, DEFAULT_MMS_MAX_BYTES, partsLabel } from "./protocol.js";
 import { Store } from "./store.js";
+import { Media } from "./media.js";
+import { prepareAttachment, attachmentBudget } from "./imaging.js";
 import { RelayTransport, DemoTransport } from "./transport.js";
 import { FakeWatch } from "./demo.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const DEFAULT_RELAY = "https://tether-relay-wy1m.onrender.com"; // Render free web service (relay/)
 const OLD_DEFAULT_RELAYS = ["https://tether-relay.onrender.com"]; // placeholder used before the relay was deployed
 const LS_KEY = "tether.v1";
@@ -28,6 +31,12 @@ let conn = { state: "offline", info: {} };
 let route = { view: "list" };        // {view:"list"} | {view:"thread", id} | {view:"new"}
 let composeRecipient = null;          // {address, name} while composing to someone with no thread yet
 let lastWarning = null;
+const media = new Media({ send: (p) => send(p), canSend: () => canSend() });
+const liveIds = new Set();            // ids of messages that arrived while open: load their pictures full size
+const mediaErr = new Map();           // media key -> error text
+let tray = [];                        // pictures waiting in the composer: {id, file, status, att, url, err}
+let trayGen = 0;
+const MAX_ATTACH = 4;
 
 // ---------- small DOM helper ----------
 function h(tag, attrs = {}, ...kids) {
@@ -116,13 +125,15 @@ async function startConnection() {
     transport = new RelayTransport({ relayUrl: settings.relayUrl || DEFAULT_RELAY, roomId: settings.pair.roomId, key, clientId: settings.clientId });
   } else return;
   transport.onstate = (state, info) => { conn = { state, info: info || {} }; if (info && info.warning) { lastWarning = info.warning; toast(info.warning); } renderConn(); };
-  transport.onmessage = (m) => store.apply(m);
+  transport.onmessage = (m) => { if (m.type === T.MEDIA_START || m.type === T.MEDIA_ERROR) media.onMessage(m); else store.apply(m); };
+  transport.onbinary = (p) => media.onBinary(p);
   transport.onwatch = (online) => {
     if (!online) { renderConn(); return; }
     send({ type: T.HELLO, clientId: settings.clientId, app: "tether-web", version: VERSION });
     send({ type: T.SYNC_REQUEST, limit: 60 });
     send({ type: T.CONTACTS_REQUEST });
     if (route.view === "thread" && !route.id.startsWith("new:")) send({ type: T.THREAD_REQUEST, threadId: route.id, limit: 60 });
+    media.resume();
     renderConn();
   };
   transport.start();
@@ -180,6 +191,7 @@ function go(hash, replace) {
 function onRoute() {
   const prev = route;
   route = parseHash();
+  if (tray.length && !(prev.view === route.view && prev.id === route.id) && !(prev.view === "new" && route.view === "thread")) clearTray();
   if (route.view === "thread" && !store.threads.has(route.id) && store.synced) route = { view: "list" };
   if (route.view !== "new" && prev.view === "new" && !(route.view === "thread")) composeRecipient = null;
   $("shell").classList.toggle("in-thread", route.view !== "list");
@@ -305,12 +317,73 @@ function renderMessages(forceBottom) {
     const [ic, label] = m.dir === "out" ? statusIcon(m.status, m.error) : [null, ""];
     const info = h("div", { class: "info", title: m.error && m.error.code ? "Error: " + m.error.code : null }, fmtTime(m.date), ic ? " · " : null, ic, m.dir === "out" ? label : null);
     const err = m.status === STATUS.FAILED && m.error && m.error.message ? h("div", { class: "err" }, m.error.message) : null;
-    const el = h("div", { class: `msg ${m.dir} ${m.status || ""}${grouped || groupedOut ? " grouped" : ""}` }, h("div", { class: "bubble" }, linkify(m.body || "")), info, err);
-    if (m.status === STATUS.FAILED) el.addEventListener("click", () => retry(id, m));
+    const bubble = m.parts && m.parts.length
+      ? h("div", { class: "bubble has-media" }, m.parts.map(p => mediaEl(m, p)), m.body ? h("div", { class: "cap" }, linkify(m.body)) : null)
+      : h("div", { class: "bubble" }, linkify(m.body || ""));
+    const el = h("div", { class: `msg ${m.dir} ${m.status || ""}${grouped || groupedOut ? " grouped" : ""}` }, bubble, info, err);
+    if (m.status === STATUS.FAILED) el.addEventListener("click", (e) => { if (!e.target.closest(".media")) retry(id, m); });
     box.append(el);
   });
   if (forceBottom || nearBottom) box.scrollTop = box.scrollHeight;
 }
+// ---------- pictures in messages ----------
+const isGif = (p) => /gif/i.test((p && p.mime) || "");
+function wantVariant(m, p) { return liveIds.has(m.id) || (p.size && p.size <= 100 * 1024) ? "full" : "thumb"; }
+function mediaEl(m, p) {
+  const style = p.width && p.height ? `aspect-ratio:${p.width} / ${p.height}` : null;
+  const el = h("button", { class: "media" + (isGif(p) ? " gif" : ""), type: "button", style, title: isGif(p) ? "GIF · tap to open" : "Tap to view full size" });
+  el.addEventListener("click", (e) => { e.stopPropagation(); openViewer(p); });
+  let url = null, showingFull = false;
+  if (p.local) { url = p.url; showingFull = true; }
+  else if (p.id) {
+    const v = wantVariant(m, p);
+    const full = media.cached(p.id, "full"), have = full || media.cached(p.id, v);
+    if (have) { url = have.url; showingFull = !!full; }
+    else {
+      const key = Media.key(p.id, v);
+      if (mediaErr.has(key)) {
+        el.classList.add("failed"); el.textContent = "Picture didn't load · tap to retry";
+        el.onclick = (e) => { e.stopPropagation(); mediaErr.delete(key); renderMessages(false); };
+        return el;
+      }
+      el.classList.add("loading");
+      if (canSend()) media.get(p.id, v).catch(() => {});
+    }
+  } else el.classList.add("loading");
+  if (url) el.append(h("img", { src: url, alt: isGif(p) ? "GIF" : "Picture", draggable: "false" }));
+  if (isGif(p) && !showingFull) el.append(h("span", { class: "tag" }, "GIF"));
+  if (m.progress != null && m.progress < 1 && m.status === "sending") el.append(h("span", { class: "prog", style: `width:${Math.round(m.progress * 100)}%` }));
+  return el;
+}
+let mediaRender = 0;
+media.on((key, entry, err) => {
+  if (err) mediaErr.set(key, err); else mediaErr.delete(key);
+  if (!mediaRender) mediaRender = requestAnimationFrame(() => { mediaRender = 0; if (route.view === "thread") renderMessages(false); refreshViewer(); });
+});
+
+// ---------- full-size viewer ----------
+let viewerPart = null;
+function openViewer(p) {
+  viewerPart = p;
+  $("viewer").hidden = false;
+  if (!p.local && p.id && !media.cached(p.id, "full")) media.get(p.id, "full").catch(() => {});
+  refreshViewer();
+}
+function closeViewer() { $("viewer").hidden = true; viewerPart = null; $("viewerImg").removeAttribute("src"); }
+function refreshViewer() {
+  const p = viewerPart; if (!p) return;
+  const full = p.local ? { url: p.url, size: p.size } : media.cached(p.id, "full");
+  const shown = full || (p.id && media.cached(p.id, "thumb"));
+  const img = $("viewerImg"), msg = $("viewerMsg");
+  if (shown) { if (img.getAttribute("src") !== shown.url) img.src = shown.url; img.hidden = false; } else img.hidden = true;
+  const err = p.id && mediaErr.get(Media.key(p.id, "full"));
+  msg.hidden = !!full; msg.textContent = err ? "Couldn't load the full picture: " + err : "Loading full size from the watch…";
+  const sz = full && full.size ? ` · ${Math.round(full.size / 1024)} KB` : "";
+  $("viewerInfo").textContent = (isGif(p) ? "GIF" : "Picture") + (p.width && p.height ? ` · ${p.width}×${p.height}` : "") + sz;
+  const save = $("viewerSave");
+  if (full) { save.hidden = false; save.href = full.url; save.download = "tether-" + (p.id || Date.now()) + (isGif(p) ? ".gif" : ".jpg"); } else save.hidden = true;
+}
+
 function loadEarlier(id) {
   const list = store.messages.get(id) || [];
   const before = list.length ? list[0].date : Date.now();
@@ -347,13 +420,80 @@ function pickRecipient(address, name) {
   renderThreadPane();
 }
 
+// ---------- attachments (composer tray) ----------
+function mmsCaps() {
+  const w = store.watch;
+  const supported = conn.state === "demo" || !!(w && Array.isArray(w.features) && w.features.includes("mms"));
+  const mm = (w && w.mms) || {};
+  return { supported, known: !!w, maxBytes: mm.maxBytes > 0 ? mm.maxBytes : DEFAULT_MMS_MAX_BYTES, maxW: mm.maxWidth || 1600, maxH: mm.maxHeight || 1600 };
+}
+function addFiles(list) {
+  const files = [...(list || [])].filter(f => f && (f.type ? f.type.startsWith("image/") : true));
+  if (!files.length) { if (list && list.length) toast("Only pictures and GIFs can be sent."); return; }
+  const hasTarget = route.view === "thread" || (route.view === "new" && composeRecipient);
+  if (!hasTarget) { toast("Pick who to send it to first."); return; }
+  const caps = mmsCaps();
+  if (caps.known && !caps.supported) toast("Your watch's Tether app is too old to send pictures. Update it (version 1.1.0 or newer).");
+  const room = MAX_ATTACH - tray.length;
+  if (files.length > room) toast(`Up to ${MAX_ATTACH} pictures per message.`);
+  for (const file of files.slice(0, Math.max(0, room))) tray.push({ id: Math.random().toString(36).slice(2), file, status: "working", att: null, url: null, err: null });
+  processTray();
+}
+async function processTray() {
+  const gen = ++trayGen;
+  renderTray(); updateSendButton();
+  const caps = mmsCaps();
+  const budget = attachmentBudget(caps.maxBytes, tray.length, $("msgInput").value);
+  for (const it of [...tray]) {
+    if (gen !== trayGen) return;
+    if (it.status === "error") continue;
+    if (it.status === "ready" && it.att.bytes.length <= budget) continue;
+    it.status = "working"; renderTray(); updateSendButton();
+    try {
+      const att = await prepareAttachment(it.file, budget, { maxW: caps.maxW, maxH: caps.maxH });
+      if (!tray.includes(it)) continue;
+      if (gen !== trayGen) return;
+      if (it.url) URL.revokeObjectURL(it.url);
+      it.att = att; it.url = URL.createObjectURL(new Blob([att.bytes], { type: att.mime })); it.status = "ready";
+      if (att.note) toast(att.note);
+    } catch (e) { it.status = "error"; it.err = e.message || String(e); }
+    renderTray(); updateSendButton();
+  }
+}
+function removeTrayItem(it) {
+  tray = tray.filter(x => x !== it);
+  if (it.url) URL.revokeObjectURL(it.url);
+  trayGen++; processTray();
+}
+function clearTray(keepUrls) {
+  if (!keepUrls) for (const it of tray) if (it.url) URL.revokeObjectURL(it.url);
+  tray = []; trayGen++; renderTray(); updateSendButton();
+}
+function renderTray() {
+  const box = $("attachTray");
+  box.hidden = !tray.length;
+  box.replaceChildren(...tray.map(it => {
+    const label = it.status === "working" ? "Shrinking to fit…" : it.status === "error" ? it.err
+      : `${it.att.animated ? "GIF · " : ""}${Math.max(1, Math.round(it.att.bytes.length / 1024))} KB${it.att.note ? " · " + it.att.note.replace(/^Shrunk to fit: /, "") : ""}`;
+    return h("div", { class: "tray-item " + it.status, title: it.file.name || "" },
+      h("div", { class: "thumb" }, it.url ? h("img", { src: it.url, alt: "" }) : it.status === "working" ? h("div", { class: "spinner" }) : icon("i-image")),
+      it.att && it.att.animated ? h("span", { class: "tag" }, "GIF") : null,
+      h("div", { class: "lbl" }, label),
+      h("button", { class: "rm", type: "button", "aria-label": "Remove", onclick: () => removeTrayItem(it) }, icon("i-x")));
+  }));
+}
+
 function updateSendButton() {
   const text = $("msgInput").value;
   const hasTarget = route.view === "thread" || (route.view === "new" && composeRecipient);
-  $("sendBtn").disabled = !text.trim() || !hasTarget;
+  const ready = tray.filter(i => i.status === "ready").length, working = tray.some(i => i.status === "working");
+  $("sendBtn").disabled = !(text.trim() || ready) || working || !hasTarget;
   const seg = smsSegments(text);
   const info = $("segInfo");
-  if (seg.units > 100 || seg.segments > 1) {
+  if (tray.length) {
+    const total = tray.reduce((n, i) => n + (i.att ? i.att.bytes.length : 0), 0);
+    info.textContent = working ? "Preparing picture…" : `Picture message · ${Math.round(total / 1024)} of ${Math.round(mmsCaps().maxBytes / 1024)} KB`;
+  } else if (seg.units > 100 || seg.segments > 1) {
     const cap = seg.segments <= 1 ? seg.perSegment : seg.segments * seg.perSegment;
     info.textContent = `${seg.segments} SMS · ${cap - seg.units} left${seg.encoding === "UCS-2" ? " · emoji/unicode" : ""}`;
   } else info.textContent = "";
@@ -362,6 +502,7 @@ function autosize() { const ta = $("msgInput"); ta.style.height = "auto"; ta.sty
 
 async function doSend() {
   const body = $("msgInput").value.trim();
+  if (tray.length) return doSendMms(body);
   if (!body) return;
   let to;
   if (route.view === "thread") { const t = store.threads.get(route.id); if (!t) return; to = t.address; }
@@ -373,8 +514,54 @@ async function doSend() {
   if (route.view === "new") { composeRecipient = null; go("#/t/" + encodeURIComponent(threadId), true); }
   try { await send(payload); } catch (e) { store.failLocal(payload.clientMsgId, "Couldn't reach the watch: " + e.message); }
 }
+function mmsBlocker() {
+  const caps = mmsCaps();
+  if (!caps.supported) return "Your watch's Tether app can't send pictures yet. Install the new watch app (1.1.0 or newer).";
+  if (transport && transport.binOk === false) return "The relay server needs an update before it can carry pictures.";
+  return null;
+}
+async function doSendMms(body) {
+  if (tray.some(i => i.status === "working")) return;
+  let to;
+  if (route.view === "thread") { const t = store.threads.get(route.id); if (!t) return; to = t.address; }
+  else if (route.view === "new" && composeRecipient) to = composeRecipient.address;
+  else return;
+  if (!canSend()) { toast("Not connected to your watch — nothing was sent."); return; }
+  const block = mmsBlocker(); if (block) { toast(block); return; }
+  const ready = tray.filter(i => i.status === "ready");
+  if (!ready.length) { toast("Those pictures couldn't be prepared. Remove them and try again."); return; }
+  const atts = ready.map(i => ({ ...i.att, url: i.url }));
+  clearTray(true);
+  $("msgInput").value = ""; autosize(); updateSendButton();
+  await sendMms(to, body, atts);
+}
+async function sendMms(to, body, atts) {
+  const prepared = [];
+  for (const a of atts) {
+    const { meta, chunks } = await prepareTransfer(a.bytes, { mime: a.mime, name: a.name, width: a.width, height: a.height });
+    prepared.push({ meta, chunks, url: a.url || URL.createObjectURL(new Blob([a.bytes], { type: a.mime })), mime: a.mime, width: a.width, height: a.height });
+  }
+  const { threadId, msg, payload } = store.addOutgoingMms(to, body, prepared);
+  msg._retry = { to, body, atts };
+  if (route.view === "new") { composeRecipient = null; go("#/t/" + encodeURIComponent(threadId), true); }
+  try {
+    await send(payload);
+    const total = prepared.reduce((n, p) => n + p.chunks.length, 0); let done = 0;
+    msg.progress = 0;
+    for (const p of prepared) for (const c of p.chunks) {
+      await transport.sendBinary(c);
+      msg.progress = ++done / total;
+      if (currentThreadId() === msg.threadId) renderMessages(false);
+    }
+  } catch (e) { store.failLocal(payload.clientMsgId, "Couldn't send the picture to the watch: " + e.message); }
+}
 async function retry(threadId, m) {
   if (!canSend()) { toast("Not connected to your watch."); return; }
+  if (m._retry) {
+    const block = mmsBlocker(); if (block) { toast(block); return; }
+    store.removeMessage(threadId, m);
+    return sendMms(m._retry.to, m._retry.body, m._retry.atts);
+  }
   store.removeMessage(threadId, m);
   const { payload } = store.addOutgoing(m.address, m.body);
   try { await send(payload); } catch (e) { store.failLocal(payload.clientMsgId, "Couldn't reach the watch: " + e.message); }
@@ -388,11 +575,12 @@ async function notifyIncoming(thread, message) {
     return;
   }
   const name = displayName(thread);
-  if (!document.hidden) { toast(h("span", {}, h("b", {}, name), " ", message.body.length > 80 ? message.body.slice(0, 80) + "…" : message.body), () => go("#/t/" + encodeURIComponent(thread.id))); return; }
+  const text = message.body || ("📷 " + (partsLabel(message.parts) || "Picture"));
+  if (!document.hidden) { toast(h("span", {}, h("b", {}, name), " ", text.length > 80 ? text.slice(0, 80) + "…" : text), () => go("#/t/" + encodeURIComponent(thread.id))); return; }
   if (!settings.notify || !("Notification" in window) || Notification.permission !== "granted") return;
   try {
     const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
-    const opts = { body: message.body, tag: "t-" + thread.id, renotify: true, icon: "icon-192.png", badge: "icon-192.png", data: { threadId: thread.id } };
+    const opts = { body: text, tag: "t-" + thread.id, renotify: true, icon: "icon-192.png", badge: "icon-192.png", data: { threadId: thread.id } };
     if (reg) await reg.showNotification(name, opts);
     else { const n = new Notification(name, opts); n.onclick = () => { focus(); go("#/t/" + encodeURIComponent(thread.id)); }; }
   } catch {}
@@ -411,6 +599,7 @@ function renderSettings() {
     w ? kv("Watch", w.device || "Watch") : null,
     w && w.number ? kv("Number", fmtPhone(w.number)) : null,
     w && w.perms ? kv("SMS permissions", ["send", "read", "receive", "contacts"].map(p => (w.perms[p] ? "✓ " : "✗ ") + p).join("  "), Object.values(w.perms).every(Boolean) ? "ok" : "bad") : null,
+    w ? kv("Picture messages", mmsCaps().supported ? `up to ${Math.round(mmsCaps().maxBytes / 1024)} KB${w.mms && w.mms.source === "default" ? " (carrier limit unknown)" : ""}` : "update the watch app", mmsCaps().supported ? "ok" : "bad") : null,
     ws && ws.battery != null ? kv("Watch battery", ws.battery + "%" + (ws.network ? " · " + ws.network : "")) : null,
     lastWarning ? kv("Last warning", lastWarning, "bad") : null,
   ].filter(Boolean));
@@ -451,7 +640,7 @@ store.on((kind, data) => {
     if (route.view === "thread" && store.synced && !store.threads.has(route.id)) go("#/", true);
   } else if (kind === "messages") { if (data === currentThreadId()) renderMessages(false); }
   else if (kind === "rekey") { if (currentThreadId() === data.from) go("#/t/" + encodeURIComponent(data.to), true); }
-  else if (kind === "incoming") notifyIncoming(data.thread, data.message);
+  else if (kind === "incoming") { if (data.message.parts && data.message.parts.length) liveIds.add(data.message.id); notifyIncoming(data.thread, data.message); }
   else if (kind === "watch") { renderConn(); }
   else if (kind === "error") toast("Watch: " + (data.message || data.code));
 });
@@ -519,8 +708,25 @@ $("msgInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && settings.enterSends && !e.isComposing) { e.preventDefault(); doSend(); }
 });
 $("composer").addEventListener("submit", (e) => { e.preventDefault(); doSend(); });
+$("attachBtn").addEventListener("click", () => $("fileInput").click());
+$("fileInput").addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
+document.addEventListener("paste", (e) => {
+  if (route.view === "list" || !e.clipboardData) return;
+  const files = [...e.clipboardData.items].filter(i => i.kind === "file" && i.type.startsWith("image/")).map(i => i.getAsFile()).filter(Boolean);
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+let dragDepth = 0;
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+$("threadPane").addEventListener("dragenter", (e) => { if (!hasFiles(e) || route.view === "list") return; e.preventDefault(); dragDepth++; $("dropZone").hidden = false; });
+$("threadPane").addEventListener("dragover", (e) => { if (!hasFiles(e) || route.view === "list") return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+$("threadPane").addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("dropZone").hidden = true; } });
+$("threadPane").addEventListener("drop", (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth = 0; $("dropZone").hidden = true; addFiles(e.dataTransfer.files); });
+window.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener("drop", (e) => { if (hasFiles(e)) e.preventDefault(); });
+$("viewerClose").addEventListener("click", closeViewer);
+$("viewer").addEventListener("click", (e) => { if (e.target.id === "viewer" || e.target.classList.contains("viewer-body")) closeViewer(); });
 window.addEventListener("popstate", onRoute);
-window.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (!$("settings").hidden) closeSettings(); else if (route.view !== "list") go("#/", true); } });
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (!$("viewer").hidden) closeViewer(); else if (!$("settings").hidden) closeSettings(); else if (route.view !== "list") go("#/", true); } });
 
 // service worker (offline shell + notifications)
 if ("serviceWorker" in navigator && location.protocol !== "file:") {
@@ -532,4 +738,4 @@ if ("serviceWorker" in navigator && location.protocol !== "file:") {
 route = parseHash();
 history.replaceState("root", "", location.hash || "#/");
 if (settings.demo || settings.pair) startConnection().then(onRoute); else renderAll();
-window.__tether = { store, settings, get conn() { return conn; }, formatPairCode };
+window.__tether = { store, settings, media, get conn() { return conn; }, get tray() { return tray; }, formatPairCode };

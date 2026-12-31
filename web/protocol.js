@@ -140,3 +140,120 @@ export function phoneKey(s) {
   return d.length > 10 ? d.slice(-10) : d;
 }
 export function looksLikePhone(s) { return /^\+?[\d\s().-]{3,}$/.test(String(s).trim()) && phoneKey(s).length >= 3; }
+
+// ---------- pictures & GIFs: binary chunks (PROTOCOL.md §5) ----------
+// Relay-visible binary frame: [0x01][n][n bytes route id][12-byte IV][AES-GCM ciphertext+tag]
+//   route: watch→relay = target clientId ("" = every client); relay→watch = sender clientId; client→relay and relay→client = "".
+// Sealed plaintext (a chunk): [16-byte transfer id][u32 BE index][u32 BE total][data]
+// AAD = "tether/v1:bin:" + senderRole.
+export const BIN_MAGIC = 0x01;
+export const CHUNK_BYTES = 64 * 1024;
+export const MAX_TRANSFER_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_MMS_MAX_BYTES = 300 * 1024;
+
+Object.assign(T, {
+  MMS_SEND: "mms.send",           // client→watch {clientMsgId, to, body, attachments:[{xfer,mime,size,sha256,chunks,name?,width?,height?}]}
+  MEDIA_REQUEST: "media.request", // client→watch {reqId, partId, variant:"thumb"|"full"}
+  MEDIA_START: "media.start",     // watch→client {reqId, partId, variant, xfer, mime, size, sha256, chunks, width?, height?}
+  MEDIA_ERROR: "media.error",     // watch→client {reqId, partId, code, message}
+});
+Object.assign(ERR, {
+  MMS_TOO_BIG: "mms_too_big", MMS_UNSUPPORTED: "mms_unsupported", MMS_NO_DATA: "mms_no_data", TRANSFER_FAILED: "transfer_failed",
+});
+
+export function randomXfer() { const b = new Uint8Array(16); globalThis.crypto.getRandomValues(b); return hex(b); }
+function hexToBytes(h) { const u = new Uint8Array(h.length / 2); for (let i = 0; i < u.length; i++) u[i] = parseInt(h.substr(i * 2, 2), 16); return u; }
+export async function sha256Hex(bytes) { return hex(await subtle().digest("SHA-256", bytes)); }
+
+function binAad(role) { return te.encode("tether/v1:bin:" + role); }
+/** Seal a chunk plaintext into a relay binary frame. */
+export async function sealBin(key, senderRole, plain, route = "") {
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv, additionalData: binAad(senderRole) }, key, plain));
+  const r = te.encode(route);
+  const out = new Uint8Array(2 + r.length + 12 + ct.length);
+  out[0] = BIN_MAGIC; out[1] = r.length; out.set(r, 2); out.set(iv, 2 + r.length); out.set(ct, 14 + r.length);
+  return out;
+}
+/** Parse the routing header of a binary frame: {route, body} or null. */
+export function parseBin(u8) {
+  if (!u8 || u8.length < 30 || u8[0] !== BIN_MAGIC) return null;
+  const n = u8[1]; if (n > 64 || u8.length < 2 + n + 28) return null;
+  return { route: td.decode(u8.subarray(2, 2 + n)), body: u8.subarray(2 + n) };
+}
+/** Open a relay binary frame; throws when it isn't ours. */
+export async function openBin(key, senderRole, u8) {
+  const b = parseBin(u8); if (!b) throw new Error("bad binary frame");
+  return new Uint8Array(await subtle().decrypt({ name: "AES-GCM", iv: b.body.subarray(0, 12), additionalData: binAad(senderRole) }, key, b.body.subarray(12)));
+}
+export function makeChunk(xferHex, index, total, data) {
+  const out = new Uint8Array(24 + data.length);
+  out.set(hexToBytes(xferHex), 0);
+  const dv = new DataView(out.buffer); dv.setUint32(16, index); dv.setUint32(20, total);
+  out.set(data, 24);
+  return out;
+}
+export function parseChunk(u8) {
+  if (u8.length < 24) throw new Error("short chunk");
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  return { xfer: hex(u8.subarray(0, 16)), index: dv.getUint32(16), total: dv.getUint32(20), data: u8.subarray(24) };
+}
+/** Describe bytes for a transfer: {meta, chunks:[plaintext chunk]} */
+export async function prepareTransfer(bytes, extra = {}) {
+  const xfer = randomXfer();
+  const total = Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES));
+  const chunks = [];
+  for (let i = 0; i < total; i++) chunks.push(makeChunk(xfer, i, total, bytes.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES)));
+  return { meta: { xfer, size: bytes.length, sha256: await sha256Hex(bytes), chunks: total, ...extra }, chunks };
+}
+
+/**
+ * Collects chunks into whole files. expect(meta) announces a transfer (from mms.send / media.start); chunks can arrive
+ * before or after it. add(plain) returns {meta, bytes} when a transfer completes and its size + SHA-256 check out.
+ */
+export class Reassembler {
+  constructor({ maxBytes = MAX_TRANSFER_BYTES, timeoutMs = 120000, now = () => Date.now() } = {}) {
+    this.maxBytes = maxBytes; this.timeoutMs = timeoutMs; this.now = now;
+    this.x = new Map(); // xfer -> {meta, parts:[], got, bytes, at, total}
+    this.onerror = () => {};
+  }
+  _get(xfer) {
+    let e = this.x.get(xfer);
+    if (!e) { e = { meta: null, parts: [], got: 0, bytes: 0, at: this.now(), total: 0 }; this.x.set(xfer, e); }
+    return e;
+  }
+  async expect(meta) {
+    this._gc();
+    if (!meta || !/^[0-9a-f]{32}$/.test(meta.xfer || "")) throw new Error("bad transfer id");
+    if (!(meta.size >= 0) || meta.size > this.maxBytes) throw new Error("too big");
+    const e = this._get(meta.xfer); e.meta = meta; e.total = meta.chunks;
+    return this._check(meta.xfer, e);
+  }
+  async add(plain) {
+    const c = parseChunk(plain);
+    const e = this._get(c.xfer);
+    if (c.total < 1 || c.index >= c.total || (e.total && c.total !== e.total)) return null;
+    e.total = c.total;
+    if (!e.parts[c.index]) { e.parts[c.index] = c.data.slice(); e.got++; e.bytes += c.data.length; }
+    if (e.bytes > this.maxBytes) { this.x.delete(c.xfer); this.onerror(c.xfer, "too big"); return null; }
+    return this._check(c.xfer, e);
+  }
+  progress(xfer) { const e = this.x.get(xfer); return e && e.total ? e.got / e.total : 0; }
+  async _check(xfer, e) {
+    if (!e.meta || e.got < e.total) return null;
+    this.x.delete(xfer);
+    const bytes = new Uint8Array(e.bytes); let o = 0;
+    for (const p of e.parts) { bytes.set(p, o); o += p.length; }
+    if (bytes.length !== e.meta.size || (e.meta.sha256 && (await sha256Hex(bytes)) !== e.meta.sha256)) { this.onerror(xfer, "checksum"); return null; }
+    return { meta: e.meta, bytes };
+  }
+  _gc() { const t = this.now(); for (const [k, e] of this.x) if (t - e.at > this.timeoutMs) { this.x.delete(k); this.onerror(k, "timeout"); } }
+}
+
+/** Short label for a message's pictures, for thread snippets and notifications. */
+export function partsLabel(parts) {
+  if (!parts || !parts.length) return "";
+  const gif = parts.some(p => /gif/i.test(p.mime || ""));
+  const n = parts.length;
+  return gif ? (n > 1 ? `GIF + ${n - 1} more` : "GIF") : (n > 1 ? `${n} pictures` : "Picture");
+}

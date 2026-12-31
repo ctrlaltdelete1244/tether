@@ -16,12 +16,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
-      - name: Unit + protocol tests
-        working-directory: test
+        with: { node-version: 22 }
+      - name: Unit + protocol + relay + picture tests
         run: |
-          npm install --no-audit --no-fund ws@8
-          node --test client.test.mjs relay-protocol.test.mjs
+          (cd relay && npm install --no-audit --no-fund)
+          cd test && npm install --no-audit --no-fund ws@8
+          node --test client.test.mjs relay-protocol.test.mjs relay-server.test.mjs mms.test.mjs
   deploy:
     needs: test
     runs-on: ubuntu-latest

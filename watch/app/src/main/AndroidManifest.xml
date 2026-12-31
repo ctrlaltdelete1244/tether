@@ -55,6 +55,13 @@
 
         <receiver android:name=".SmsResultReceiver" android:exported="false" />
 
+        <!-- Serves MMS PDUs (cache/mms) to the system MMS service for SmsManager.sendMultimediaMessage -->
+        <provider
+            android:name=".MmsFileProvider"
+            android:authorities="com.greywolf.tether.mms"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

@@ -84,4 +84,25 @@ object TetherCrypto {
         c.updateAAD(aad(senderRole))
         return String(c.doFinal(dec.decode(ctB64)), Charsets.UTF_8)
     }
+
+    // ---------- binary frames (pictures, PROTOCOL.md §5) ----------
+    private fun binAad(senderRole: String) = "tether/v1:bin:$senderRole".toByteArray(Charsets.UTF_8)
+
+    /** Seal a chunk → iv(12) + ciphertext+tag. Wrap with Transfers.frame(route, …) before sending. */
+    fun sealBin(key: ByteArray, senderRole: String, plain: ByteArray, iv: ByteArray? = null): ByteArray {
+        val nonce = iv ?: ByteArray(12).also { rng.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        c.updateAAD(binAad(senderRole))
+        return nonce + c.doFinal(plain)
+    }
+
+    /** Open iv(12)+ciphertext+tag; throws when it isn't ours. */
+    fun openBin(key: ByteArray, senderRole: String, sealed: ByteArray): ByteArray {
+        require(sealed.size >= 28) { "short" }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, sealed, 0, 12))
+        c.updateAAD(binAad(senderRole))
+        return c.doFinal(sealed, 12, sealed.size - 12)
+    }
 }

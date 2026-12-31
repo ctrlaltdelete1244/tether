@@ -9,7 +9,8 @@ import android.provider.Telephony
 class SmsResultReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val rc = resultCode
-        TetherService.instance?.post { it.sender?.onResult(intent, rc) }
+        if (intent.action == MmsSender.ACTION_MMS_SENT) TetherService.instance?.post { it.mms?.onResult(intent, rc) }
+        else TetherService.instance?.post { it.sender?.onResult(intent, rc) }
     }
 }
 

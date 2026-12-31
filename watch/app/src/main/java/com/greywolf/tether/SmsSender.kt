@@ -50,7 +50,7 @@ class SmsSender(
         emit(o)
     }
 
-    private fun smsManager(): SmsManager {
+    fun smsManager(): SmsManager {
         val base: SmsManager = if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(SmsManager::class.java)
             else @Suppress("DEPRECATION") SmsManager.getDefault()
         var sub = SubscriptionManager.getDefaultSmsSubscriptionId()

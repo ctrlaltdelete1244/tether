@@ -1,7 +1,7 @@
 // Generates test/vectors/crypto-vectors.json from web/protocol.js (the reference implementation).
 // The watch's unit tests (watch/app/src/test) load the same file, so both sides must agree byte for byte.
 import { writeFileSync } from "node:fs";
-import { deriveKeys, normalizePairCode, unb64, b64 } from "../web/protocol.js";
+import { deriveKeys, normalizePairCode, unb64, b64, makeChunk, sha256Hex, CHUNK_BYTES } from "../web/protocol.js";
 const te = new TextEncoder();
 const hex = (u) => [...u].map(b => b.toString(16).padStart(2, "0")).join("");
 const cases = [
@@ -19,5 +19,22 @@ for (const [code, role, ivHex, payload] of cases) {
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: te.encode("tether/v1:" + role) }, k.key, te.encode(plaintext)));
   out.vectors.push({ code, normalized: k.code, roomId: k.roomId, encKeyHex: hex(unb64(k.keyB64)), role, ivB64: b64(iv), plaintext, ctB64: b64(ct) });
 }
+// Binary picture frames (PROTOCOL.md §5): chunk plaintext, sealed with AAD "tether/v1:bin:<role>", wrapped with a route header.
+out.bin = [];
+for (const [code, role, ivHex, route, xfer, index, total, dataHex] of [
+  ["7K2M-9QXA-4TPD", "watch", "0c0b0a090807060504030201", "c_laptop1", "00112233445566778899aabbccddeeff", 0, 3, "47494638396101000100"],
+  ["test-wxyz-0001", "client", "101112131415161718191a1b", "", "ffeeddccbbaa99887766554433221100", 2, 3, "ffd8ffe000104a464946"],
+]) {
+  const k = await deriveKeys(code);
+  const iv = Uint8Array.from(ivHex.match(/../g).map(h => parseInt(h, 16)));
+  const data = Uint8Array.from(dataHex.match(/../g).map(h => parseInt(h, 16)));
+  const plain = makeChunk(xfer, index, total, data);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: te.encode("tether/v1:bin:" + role) }, k.key, plain));
+  const r = te.encode(route);
+  const frame = new Uint8Array([1, r.length, ...r, ...iv, ...ct]);
+  out.bin.push({ code, role, route, xfer, index, total, dataHex, chunkHex: hex(plain), frameHex: hex(frame) });
+}
+const big = new Uint8Array(CHUNK_BYTES * 2 + 1000); for (let i = 0; i < big.length; i++) big[i] = (i * 7 + 3) & 255;
+out.transfer = { pattern: "byte[i] = (i*7+3) & 255", size: big.length, chunks: Math.ceil(big.length / CHUNK_BYTES), sha256: await sha256Hex(big) };
 writeFileSync(new URL("../test/vectors/crypto-vectors.json", import.meta.url), JSON.stringify(out, null, 2) + "\n");
 console.log(JSON.stringify(out, null, 1).slice(0, 1500));

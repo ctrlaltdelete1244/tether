@@ -28,7 +28,7 @@ test("relay pairs client with watch, forwards sealed frames only, reports presen
 
   const c = client(`${base}/ws?v=1&role=client&room=${keys.roomId}&id=c_test1`);
   await c.ready;
-  assert.deepEqual(await c.next(f => f.ev === "hello"), { t: "relay", ev: "hello", watch: false });
+  assert.deepEqual(await c.next(f => f.ev === "hello"), { t: "relay", ev: "hello", watch: false, features: ["bin"] });
 
   const w = await startFakeWatch({ relay: base, pairCode: code, speed: 0.01 });
   t.after(() => w.close());
