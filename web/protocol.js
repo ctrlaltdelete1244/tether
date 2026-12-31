@@ -86,7 +86,7 @@ export const T = {
   SYNC_REQUEST: "sync.request",   // {limit}
   THREAD_REQUEST: "thread.request", // {threadId, before?, limit}
   CONTACTS_REQUEST: "contacts.request", // {}
-  SEND: "sms.send",               // {clientMsgId, to, body}
+  SEND: "sms.send",               // {clientMsgId, to, body}   (to = string; a group send uses mms.send with to:[…])
   MARK_READ: "thread.read",       // {threadId}
   // watch -> client(s)
   HELLO_ACK: "hello.ack",         // {device, appVersion, number?, perms:{send,read,receive,contacts}, mode}
@@ -139,6 +139,23 @@ export function phoneKey(s) {
   const d = String(s || "").replace(/\D/g, "");
   return d.length > 10 ? d.slice(-10) : d;
 }
+/** Group conversations (PROTOCOL.md §6): the sorted keys of everyone in it except the user, joined with ".". */
+export function memberKey(addresses) {
+  return [...new Set((addresses || []).map(a => String(a || "").includes("@") ? String(a).trim().toLowerCase() : phoneKey(a)).filter(Boolean))].sort().join(".");
+}
+/** Unique recipients (by phone key), order kept. */
+export function uniqueRecipients(list) {
+  const seen = new Set(), out = [];
+  for (const a of list || []) { const s = String(a || "").trim(); const k = memberKey([s]); if (k && !seen.has(k)) { seen.add(k); out.push(s); } }
+  return out;
+}
+/** Split what the user typed in the To field into numbers/names: commas, semicolons or new lines. */
+export function splitRecipients(text) { return String(text || "").split(/[,;\n]+/).map(s => s.trim()).filter(Boolean); }
+/** "Kyle, Micah +2" from display names. */
+export function groupTitle(names, shown = 2) {
+  const firsts = (names || []).map(n => /\p{L}/u.test(n || "") ? String(n).trim().split(/\s+/)[0] : String(n || ""));
+  return firsts.length <= shown + 1 ? firsts.join(", ") : firsts.slice(0, shown).join(", ") + ` +${firsts.length - shown}`;
+}
 export function looksLikePhone(s) { return /^\+?[\d\s().-]{3,}$/.test(String(s).trim()) && phoneKey(s).length >= 3; }
 
 // ---------- pictures & GIFs: binary chunks (PROTOCOL.md §5) ----------
@@ -152,7 +169,7 @@ export const MAX_TRANSFER_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MMS_MAX_BYTES = 300 * 1024;
 
 Object.assign(T, {
-  MMS_SEND: "mms.send",           // client→watch {clientMsgId, to, body, attachments:[{xfer,mime,size,sha256,chunks,name?,width?,height?}]}
+  MMS_SEND: "mms.send",           // client→watch {clientMsgId, to: string | [string…] (group), body, attachments:[{xfer,mime,size,sha256,chunks,name?,width?,height?}] (may be empty for a group text)}
   MEDIA_REQUEST: "media.request", // client→watch {reqId, partId, variant:"thumb"|"full"}
   MEDIA_START: "media.start",     // watch→client {reqId, partId, variant, xfer, mime, size, sha256, chunks, width?, height?}
   MEDIA_ERROR: "media.error",     // watch→client {reqId, partId, code, message}

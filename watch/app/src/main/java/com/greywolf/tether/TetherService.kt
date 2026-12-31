@@ -61,7 +61,7 @@ class TetherService : Service() {
 
     // Pictures (PROTOCOL.md §5)
     private val reassembler = Transfers.Reassembler()
-    private class MmsWait(val clientMsgId: String, val to: String, val body: String, val metas: List<JSONObject>) {
+    private class MmsWait(val clientMsgId: String, val to: List<String>, val body: String, val metas: List<JSONObject>) {
         val got = HashMap<String, ByteArray>(); var timeout: Runnable? = null
     }
     private val mmsWaiting = HashMap<String, MmsWait>()
@@ -102,6 +102,7 @@ class TetherService : Service() {
         sender = SmsSender(this, repo, h, emit = { send(it, null) }, onSendingState = ::setBlocked, log = ::event)
         mms = MmsSender(this, repo, { sender!!.smsManager() }, h, emit = { send(it, null) }, log = ::event)
         h.post {
+            repo.ownNumber = ownNumber()
             lastMmsId = repo.maxInboxMmsId()
             // leftover PDU files from a send that never reported back
             MmsFileProvider.dir(this).listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 86_400_000L) it.delete() }
@@ -280,6 +281,7 @@ class TetherService : Service() {
     private fun handle(m: JSONObject, from: String?) {
         when (m.optString("type")) {
             "hello" -> {
+                repo.ownNumber = ownNumber() // permissions may have been granted since start
                 send(helloAck(), from)
                 send(watchStatus(), from)
             }
@@ -295,7 +297,9 @@ class TetherService : Service() {
                 val id = m.optString("clientMsgId")
                 if (id.isEmpty()) { send(err("bad_request", "Missing clientMsgId", "sms.send"), from); return }
                 if (prefs.seenSend(id)) return // replayed or retried frame: never send the same text twice
-                sender?.send(id, m.optString("to"), m.optString("body"))
+                val to = recipientsOf(m)
+                if (to.size >= 2) withWakeLock { mms?.send(id, to, m.optString("body"), emptyList()) } // group text = one MMS
+                else sender?.send(id, to.firstOrNull() ?: "", m.optString("body"))
             }
             "thread.read" -> { /* non-default SMS apps can't mark messages read */ }
             "mms.send" -> startMms(m, from)
@@ -314,11 +318,15 @@ class TetherService : Service() {
         if (id.isEmpty()) { send(err("bad_request", "Missing clientMsgId", "mms.send"), from); return }
         if (prefs.seenSend(id)) return
         val arr = m.optJSONArray("attachments") ?: JSONArray()
-        if (arr.length() == 0) { sender?.send(id, m.optString("to"), m.optString("body")); return }
+        val to = recipientsOf(m)
+        if (arr.length() == 0) {
+            if (to.size >= 2) withWakeLock { mms?.send(id, to, m.optString("body"), emptyList()) } else sender?.send(id, to.firstOrNull() ?: "", m.optString("body"))
+            return
+        }
         if (arr.length() > 6) { failStatus(id, "mms_too_big", "Too many pictures in one message (6 max)."); return }
         val metas = (0 until arr.length()).map { arr.getJSONObject(it) }
         if (metas.sumOf { it.optLong("size") } > Transfers.MAX_TRANSFER_BYTES) { failStatus(id, "mms_too_big", "Those pictures are too big for a picture message."); return }
-        val w = MmsWait(id, m.optString("to"), m.optString("body"), metas)
+        val w = MmsWait(id, to, m.optString("body"), metas)
         mmsWaiting[id] = w
         w.timeout = Runnable {
             if (mmsWaiting.remove(id) != null) { metas.forEach { reassembler.drop(it.optString("xfer")) }; failStatus(id, "transfer_failed", "The picture didn't finish reaching the watch. Check the connection and try again.") }
@@ -330,6 +338,13 @@ class TetherService : Service() {
                 cancelWait(w); failStatus(id, "transfer_failed", "The picture couldn't be received by the watch (${e.message ?: "bad data"})."); return
             }
         }
+    }
+
+    /** `to` is one number (string) or, for a group, an array of numbers (PROTOCOL.md §6). */
+    private fun recipientsOf(m: JSONObject): List<String> {
+        val a = m.optJSONArray("to")
+        val raw = if (a != null) (0 until a.length()).map { a.optString(it) } else listOf(m.optString("to"))
+        return Groups.cleanRecipients(raw).ifEmpty { raw.take(1) }
     }
 
     private fun cancelWait(w: MmsWait) {
@@ -421,8 +436,9 @@ class TetherService : Service() {
             if (!msg.has("parts") && msg.optString("body").isEmpty() && attempt < 3) { scheduleMmsCheck(3000, attempt + 1); return } // parts not written yet
             lastMmsId = maxOf(lastMmsId, r.id)
             val from = msg.optString("address")
-            event("Picture from ${repo.nameFor(from) ?: from}")
-            if (ws != null) withWakeLock { send(JSONObject().put("type", "sms.incoming").put("message", msg).put("thread", repo.thread(r.threadId, from)), null) }
+            val convId = msg.optString("threadId") // the group thread for group MMS, not the sender's own thread
+            event((if (msg.optBoolean("group")) "Group message from " else if (msg.has("parts")) "Picture from " else "Message from ") + (repo.nameFor(from) ?: from))
+            if (ws != null) withWakeLock { send(JSONObject().put("type", "sms.incoming").put("message", msg).put("thread", repo.thread(convId, from)), null) }
         }
     }
 
@@ -445,7 +461,7 @@ class TetherService : Service() {
     private fun has(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
     private fun helloAck() = JSONObject().put("type", "hello.ack").put("device", deviceName()).put("appVersion", BuildConfig.VERSION_NAME)
-        .put("perms", perms()).put("mode", prefs.mode).put("features", JSONArray().put("mms"))
+        .put("perms", perms()).put("mode", prefs.mode).put("features", JSONArray().put("mms").put("group"))
         .apply { ownNumber()?.let { put("number", it) }; mms?.let { put("mms", it.caps()) } }
 
     private fun watchStatus(): JSONObject {
@@ -498,7 +514,14 @@ class TetherService : Service() {
     @Suppress("DEPRECATION")
     private fun ownNumber(): String? = try {
         val ok = has(Manifest.permission.READ_PHONE_NUMBERS) || has(Manifest.permission.READ_PHONE_STATE)
-        if (!ok) null else getSystemService(TelephonyManager::class.java)?.line1Number?.takeIf { it.isNotBlank() }
+        if (!ok) null else {
+            var n: String? = null
+            if (Build.VERSION.SDK_INT >= 33) try {
+                val sm = getSystemService(android.telephony.SubscriptionManager::class.java)
+                n = sm?.getPhoneNumber(android.telephony.SubscriptionManager.getDefaultSubscriptionId())?.takeIf { it.isNotBlank() }
+            } catch (e: Exception) { }
+            n ?: getSystemService(TelephonyManager::class.java)?.line1Number?.takeIf { it.isNotBlank() }
+        }
     } catch (e: Exception) { null }
 
     private fun networkName(): String? {

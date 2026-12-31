@@ -1,4 +1,4 @@
-# Tether protocol v1 (+ pictures, §5)
+# Tether protocol v1 (+ pictures, §5; group texts, §6)
 
 How the watch app, the relay and the web client talk. The web client (`web/`) implements the client side today;
 `test/mock-relay.mjs` is a working reference for the relay side and a Node fake watch. The real relay (`relay/`) and the
@@ -67,8 +67,8 @@ WebSocket: `wss://<relay>/ws?v=1&role=<watch|client>&room=<roomId>[&id=<clientId
 
 JSON objects with a `type`. Timestamps are Unix ms. Phone numbers are strings exactly as Android stores them.
 
-Thread = `{id, address, name|null, snippet, date, unread, lastDir:"in"|"out", lastStatus}`
-Message = `{id, threadId, address, body, date, dir:"in"|"out", status?, error?, read?, kind?:"mms", parts?:[Part]}`
+Thread = `{id, address, name|null, snippet, date, unread, lastDir:"in"|"out", lastStatus, isGroup?, addresses?, names?, lastFrom?}` (group fields: §6)
+Message = `{id, threadId, address, body, date, dir:"in"|"out", status?, error?, read?, kind?:"mms", parts?:[Part], group?, from?}`
 Part = `{id, mime, name?, size?, width?, height?}` (a picture in a picture message; fetch it with `media.request`). MMS message ids are `"mms:<row id>"`.
 
 ### Client → watch
@@ -80,13 +80,13 @@ Part = `{id, mime, name?, size?, width?, height?}` (a picture in a picture messa
 | `contacts.request` | — | `contacts` |
 | `sms.send` | `clientMsgId, to, body` | a series of `sms.status` |
 | `thread.read` | `threadId` | nothing (the watch may mark the SMS read if it can; non-default SMS apps usually can't write) |
-| `mms.send` | `clientMsgId, to, body, attachments:[{xfer, mime, size, sha256, chunks, name?, width?, height?}]` + binary chunks (§5) | `sms.status`: `queued` → `sent` \| `failed` |
+| `mms.send` | `clientMsgId, to, body, attachments:[{xfer, mime, size, sha256, chunks, name?, width?, height?}]` + binary chunks (§5). `to` may be an array for a group (§6); `attachments` may be empty for a group text | `sms.status`: `queued` → `sent` \| `failed` |
 | `media.request` | `reqId, partId, variant:"thumb"\|"full"` | `media.start` + binary chunks to that client, or `media.error` |
 
 ### Watch → client(s)
 | type | fields |
 |---|---|
-| `hello.ack` | `device, appVersion, number?, perms:{send,read,receive,contacts}, mode:"always"|"on_demand", features?:["mms"], mms?:{maxBytes, maxWidth?, maxHeight?, source:"carrier"\|"default", enabled}` |
+| `hello.ack` | `device, appVersion, number?, perms:{send,read,receive,contacts}, mode:"always"|"on_demand", features?:["mms","group"], mms?:{maxBytes, maxWidth?, maxHeight?, source:"carrier"\|"default", enabled}` |
 | `watch.status` | `battery?, network?, sending:"ok"|"blocked", detail?` (send again whenever it changes) |
 | `sync` | `threads:[Thread]` newest first |
 | `thread` | `threadId, messages:[Message], hasMore` |
@@ -110,7 +110,7 @@ Error codes (`error.code`): `no_permission`, `generic_failure`, `no_service`, `r
 `message` is shown to the user word for word, so make it plain English.
 
 ## 4. Not in v1
-* Group MMS, video/audio attachments (shown as a note), picture messages to more than one person.
+* Video/audio attachments (shown as a note). (Group MMS were added in §6.)
 * Waking a sleeping watch from the browser. `on_demand` mode needs either a periodic check on the watch or push (FCM);
   for v1 the watch is either always connected or connected while its app is open.
 * Forward secrecy / key rotation beyond "New code", and replay protection (a relay could replay an old encrypted frame;
@@ -159,3 +159,49 @@ checks size + SHA-256, and drops incomplete transfers after 120 s. Caps: 8 MiB p
   `full` = the original bytes (photos over 3 MB are scaled to 1600 px JPEG). The watch answers `media.start` (targeted with
   `to`) followed by the chunks, routed to that client only. The web client keeps two requests in flight, loads live incoming
   pictures and small parts (≤ 100 KB) full size, older ones as thumbnails, and full size on tap.
+
+## 6. Group texts — added Dec 31, 2026 (web 0.4.0, watch 1.2.0)
+
+Group texts are MMS (even text-only ones). All additions are optional fields, so old peers keep working: a 1.1.0 watch
+never sends them, and a 0.3.x client ignores them (it shows a group as a thread named after one member).
+
+### Why groups used to split
+Android files an incoming MMS under a thread built from its recipients only when the default SMS app has group
+messaging on; otherwise (and on watches whose messaging app doesn't do groups) `PduPersister` uses **the sender alone**,
+so a group chat lands in one 1:1 thread per sender. Watch 1.1.0 trusted `thread_id` and labelled each thread with the
+last sender's address, so the web showed one thread per person. Watch 1.2.0 groups MMS by who is on them instead.
+
+### How the watch groups messages
+* Members of an MMS = every From (137), To (151) and Cc (130) address in `content://mms/<id>/addr`, minus
+  `insert-address-token` and **minus the user's own number**. 2+ members = a group message.
+* Own number: `SubscriptionManager.getPhoneNumber` (Android 13+) or `TelephonyManager.line1Number` when the SIM reports
+  it. Otherwise it is guessed: on a received MMS, the one address that isn't one of its Android thread's recipients
+  (`content://mms-sms/canonical-addresses`, which never include the user) is the user; failing that, the address on the
+  To line of most received MMS that never appears as a sender, an SMS address or a recipient of a sent message.
+* A group's conversation id: the real Android thread whose recipients are exactly those members, if one exists
+  (e.g. after the first group send, which creates it with `Telephony.Threads.getOrCreateThreadId(set)`); otherwise a
+  virtual id **`g:<key>.<key>…`** (each key = last 10 digits, sorted). Ids are opaque strings to clients; both kinds
+  work with `thread.request`. A 1:1 thread no longer includes group MMS that Android filed under it.
+
+### Fields
+* Thread (group): `isGroup:true`, `addresses:[string]` (everyone except the user, stable order), `names:[string|null]`
+  (contact names, same order), `name` = a ready-made title like `"Kyle, Micah +2"`, `address` = `addresses[0]` (for old
+  clients), `lastFrom:{address, name|null}` when the newest message is incoming. `snippet` is the plain text; clients
+  prefix the sender ("Kyle: lol").
+* Message in a group: `group:true`; incoming ones also carry `from:{address, name|null}` (`address` stays the sender too).
+* `hello.ack.features` includes `"group"` when the watch can send group texts. Clients must not send `to:[…]` to a watch
+  without it (an old watch would read the array as one bad number).
+
+### Sending to a group
+`mms.send {clientMsgId, to:["+1218…","701…"], body, attachments:[]}` (text) or with attachments (pictures, §5). The watch
+builds one m-send-req with **every recipient in its own To header** (From = insert-address-token) and a `text/plain`
+part, and sends it with `SmsManager.sendMultimediaMessage`; status flow as §5 (`queued` → `sent` | `failed`, no delivery
+reports). `queued` carries the group's real `threadId` (and `thread`). An `sms.send` with an array `to` is treated the same.
+A client composing a new group shows it under `new:g:<keys>` until that first status.
+Group messages need the watch's mobile data like any MMS (`mms_no_data` otherwise).
+
+### Limits
+* Incoming group messages that a sender's phone sends as separate SMS (some phones do when MMS is off) are ordinary
+  1:1 texts and can't be regrouped.
+* A not-yet-downloaded MMS (m-type 130) only lists its sender, so it shows in that person's thread until downloaded.
+* If the own number can't be found or guessed, the user's number may show up as a group member.

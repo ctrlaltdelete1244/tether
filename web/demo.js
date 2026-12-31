@@ -1,5 +1,5 @@
 // A fake watch that speaks protocol v1, used by demo mode and the tests. All data is made up (555 numbers).
-import { T, STATUS, ERR, phoneKey, Reassembler, prepareTransfer, DEFAULT_MMS_MAX_BYTES, partsLabel } from "./protocol.js";
+import { T, STATUS, ERR, phoneKey, Reassembler, prepareTransfer, DEFAULT_MMS_MAX_BYTES, partsLabel, memberKey, uniqueRecipients, groupTitle } from "./protocol.js";
 import { GIFEncoder, quantize, applyPalette } from "./vendor/gifenc.esm.js";
 
 /** A small made-up animated GIF (a bouncing teal ball) so the demo has a picture message without shipping files. */
@@ -99,6 +99,23 @@ function seed(now) {
     messages.set(threadId, msgs);
     threads.set(threadId, { id: threadId, address, name: name || null });
   }
+  // a group text (all group messages are MMS on a real watch)
+  {
+    const members = ["Sam Carter", "Jordan Lee", "Ava Nguyen"].map(n => contacts.find(c => c.name === n).numbers[0]);
+    const threadId = String(tid++);
+    const g = [
+      [0, "who's coming to the scrim saturday", t(5 * HOUR + 10 * MIN)],
+      [2, "me!! after 2 though", t(5 * HOUR + 2 * MIN)],
+      [-1, "I'm in, after guitar", t(4 * HOUR + 50 * MIN)],
+      [1, "same, I'll bring the field tiles", t(55 * MIN)],
+      [0, "lol bet", t(41 * MIN)],
+    ];
+    messages.set(threadId, g.map(([who, body, date], i) => who < 0
+      ? { id: "mms:" + (id++), threadId, address: members[0], body, date, dir: "out", status: STATUS.SENT, read: true, kind: "mms", group: true }
+      : { id: "mms:" + (id++), threadId, address: members[who], body, date, dir: "in", read: true, kind: "mms", group: true,
+          from: { address: members[who], name: contacts.find(c => c.numbers[0] === members[who]).name } }));
+    threads.set(threadId, { id: threadId, address: members[0], name: null, isGroup: true, addresses: members });
+  }
   return { contacts, threads, messages, nextId: id, nextTid: tid };
 }
 
@@ -119,14 +136,30 @@ export class FakeWatch {
   _threadSummary(th) {
     const msgs = this.messages.get(th.id) || [];
     const last = msgs[msgs.length - 1];
-    return { id: th.id, address: th.address, name: th.name, snippet: last ? (last.body || (last.parts ? partsLabel(last.parts) : "")) : "", date: last ? last.date : 0,
+    const group = th.isGroup ? { isGroup: true, addresses: th.addresses, names: th.addresses.map(a => this._nameFor(a)), name: groupTitle(th.addresses.map(a => this._nameFor(a) || a)),
+      lastFrom: last && last.dir === "in" && last.from ? last.from : null } : {};
+    return { ...group, id: th.id, address: th.address, name: group.name || th.name, snippet: last ? (last.body || (last.parts ? partsLabel(last.parts) : "")) : "", date: last ? last.date : 0,
       lastDir: last ? last.dir : null, lastStatus: last ? last.status || null : null,
       unread: msgs.filter(m => m.dir === "in" && !m.read).length };
   }
   _findThreadByAddress(addr) {
+    if (Array.isArray(addr)) {
+      const list = uniqueRecipients(addr);
+      if (list.length === 1) return this._findThreadByAddress(list[0]);
+      const k = memberKey(list);
+      for (const th of this.threads.values()) if (th.isGroup && memberKey(th.addresses) === k) return th;
+      return null;
+    }
     const k = phoneKey(addr);
-    for (const th of this.threads.values()) if (phoneKey(th.address) === k) return th;
+    for (const th of this.threads.values()) if (!th.isGroup && phoneKey(th.address) === k) return th;
     return null;
+  }
+  _newThread(to) {
+    const list = Array.isArray(to) ? uniqueRecipients(to) : [to];
+    const th = list.length > 1 ? { id: String(this.nextTid++), address: list[0], name: null, isGroup: true, addresses: list }
+      : { id: String(this.nextTid++), address: list[0], name: this._nameFor(list[0]) };
+    this.threads.set(th.id, th); this.messages.set(th.id, []);
+    return th;
   }
   _nameFor(addr) {
     const k = phoneKey(addr);
@@ -138,7 +171,7 @@ export class FakeWatch {
       case T.HELLO:
         this.emit({ type: T.HELLO_ACK, device: "Galaxy Watch4 (demo)", appVersion: "demo", number: "+1 218 555 0100",
           perms: { send: true, read: true, receive: true, contacts: true }, mode: "always",
-          ...(this.mms ? { features: ["mms"], mms: { maxBytes: this.mmsMaxBytes, source: "demo" } } : {}) }, from);
+          ...(this.mms ? { features: ["mms", "group"], mms: { maxBytes: this.mmsMaxBytes, source: "demo" } } : {}) }, from);
         this.emit({ type: T.WATCH_STATUS, battery: 64, network: "LTE", sending: "ok" });
         break;
       case T.SYNC_REQUEST: {
@@ -173,15 +206,12 @@ export class FakeWatch {
       this.emit({ type: T.STATUS, clientMsgId, status: STATUS.FAILED, error: { code: ERR.BAD_NUMBER, message: "Missing number or text" } });
       return;
     }
-    let th = this._findThreadByAddress(to);
-    if (!th) {
-      th = { id: String(this.nextTid++), address: to, name: this._nameFor(to) };
-      this.threads.set(th.id, th); this.messages.set(th.id, []);
-    }
-    const m = { id: String(this.nextId++), threadId: th.id, address: th.address, body, date: this.now(), dir: "out", status: STATUS.QUEUED, read: true };
+    const th = this._findThreadByAddress(to) || this._newThread(to);
+    const m = { id: (th.isGroup ? "mms:" : "") + String(this.nextId++), threadId: th.id, address: th.address, body, date: this.now(), dir: "out", status: STATUS.QUEUED, read: true };
+    if (th.isGroup) { m.kind = "mms"; m.group = true; this.sentGroup = (this.sentGroup || []).concat([{ to: [...th.addresses], body }]); }
     this.messages.get(th.id).push(m);
     this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.QUEUED, date: m.date, thread: this._threadSummary(th) });
-    const fails = phoneKey(to).endsWith("0000");
+    const fails = (Array.isArray(to) ? to : [to]).some(a => phoneKey(a).endsWith("0000"));
     this._later(700, () => {
       if (fails) {
         m.status = STATUS.FAILED;
@@ -191,6 +221,14 @@ export class FakeWatch {
       }
       m.status = STATUS.SENT;
       this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.SENT });
+      if (th.isGroup) { // MMS: no delivery reports; someone in the group answers
+        if (this.autoReply) this._later(2500 + Math.random() * 2500, () => {
+          const who = th.addresses[Math.floor(Math.random() * th.addresses.length)];
+          const opts = REPLIES[this._nameFor(who)] || ["😂", "ok!"];
+          this.receiveGroup(th.addresses, who, opts[Math.floor(Math.random() * opts.length)]);
+        });
+        return;
+      }
       this._later(1400, () => {
         m.status = STATUS.DELIVERED;
         this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.DELIVERED });
@@ -228,8 +266,7 @@ export class FakeWatch {
   }
   _mmsGo({ msg, done }) {
     const { clientMsgId, to, body } = msg;
-    let th = this._findThreadByAddress(to);
-    if (!th) { th = { id: String(this.nextTid++), address: to, name: this._nameFor(to) }; this.threads.set(th.id, th); this.messages.set(th.id, []); }
+    const th = this._findThreadByAddress(to) || this._newThread(to);
     const parts = msg.attachments.map((a, i) => {
       const id = "p" + (this.nextId) + "_" + i;
       this.media.set(id, { bytes: done.get(a.xfer), mime: a.mime });
@@ -239,7 +276,7 @@ export class FakeWatch {
     this.messages.get(th.id).push(m);
     this.sentMms.push({ to, body, parts: msg.attachments.map(a => ({ mime: a.mime, bytes: done.get(a.xfer) })) });
     this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.QUEUED, date: m.date, thread: this._threadSummary(th) });
-    const fails = phoneKey(to).endsWith("0000");
+    const fails = (Array.isArray(to) ? to : [to]).some(a => phoneKey(a).endsWith("0000"));
     this._later(900, () => {
       if (fails) {
         m.status = STATUS.FAILED; m.error = { code: ERR.MMS_NO_DATA, message: "The watch couldn't reach the carrier's picture-message server (mobile data off?)." };
@@ -267,6 +304,16 @@ export class FakeWatch {
     const n = this.nextId++;
     const ps = parts.map((p, i) => { const id = `in${n}_${i}`; this.media.set(id, { bytes: p.bytes, mime: p.mime }); return { id, mime: p.mime, size: p.bytes.length, width: p.width, height: p.height }; });
     const m = { id: "mms:" + n, threadId: th.id, address: th.address, body: body || "", date: this.now(), dir: "in", read: false, parts: ps };
+    this.messages.get(th.id).push(m);
+    this.emit({ type: T.INCOMING, message: { ...m }, thread: this._threadSummary(th) });
+  }
+  /** Simulate an incoming group message from `from` to everyone in `members` (MMS; text-only is fine). */
+  receiveGroup(members, from, body, parts = []) {
+    const th = this._findThreadByAddress(members) || this._newThread(members);
+    const n = this.nextId++;
+    const ps = parts.map((p, i) => { const id = `in${n}_${i}`; this.media.set(id, { bytes: p.bytes, mime: p.mime }); return { id, mime: p.mime, size: p.bytes.length, width: p.width, height: p.height }; });
+    const m = { id: "mms:" + n, threadId: th.id, address: from, body: body || "", date: this.now(), dir: "in", read: false, kind: "mms", group: true,
+      from: { address: from, name: this._nameFor(from) }, ...(ps.length ? { parts: ps } : {}) };
     this.messages.get(th.id).push(m);
     this.emit({ type: T.INCOMING, message: { ...m }, thread: this._threadSummary(th) });
   }

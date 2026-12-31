@@ -2,18 +2,19 @@
 
 Send and read SMS that go out from a Galaxy Watch4 LTE's own number, typed on a laptop browser or a phone.
 
-**Status (2026-12-30 evening):** plain SMS confirmed working on Daniel's real watch (1.0.0). **Pictures & GIFs (MMS)** added:
-web client **0.3.0** (live: https://ctrlaltdelete1244.github.io/tether/), relay with binary frames (live at
-https://tether-relay-wy1m.onrender.com, Render free), Wear OS watch app **1.1.0** (`com.greywolf.tether`, versionCode 2).
-Install / upgrade on the watch: [WATCH_SETUP.md](WATCH_SETUP.md). MMS not yet tried on the real watch.
+**Status (2026-12-31):** plain SMS confirmed working on Daniel's real watch (1.0.0). **Pictures & GIFs (MMS)** added Dec 30,
+**group texts** added Dec 31: web client **0.4.0** (live: https://ctrlaltdelete1244.github.io/tether/), relay with binary
+frames (live at https://tether-relay-wy1m.onrender.com, Render free; unchanged for groups), Wear OS watch app **1.2.0**
+(`com.greywolf.tether`, versionCode 3) — APK: https://drive.usercontent.google.com/download?id=17K0bUoosse3hFelwQOpl8y87K8bFuXvp&export=download&confirm=t
+Install / upgrade on the watch: [WATCH_SETUP.md](WATCH_SETUP.md). MMS and group texts not yet tried on the real watch.
 
 | Part | Folder | Status |
 |---|---|---|
-| Web client (PWA) | `web/` | ✅ 0.3.0 built, tested, deployed to GitHub Pages |
-| Protocol spec | `PROTOCOL.md` | ✅ v1 + §5 pictures (binary frames) |
+| Web client (PWA) | `web/` | ✅ 0.4.0 built, tested, deployed to GitHub Pages |
+| Protocol spec | `PROTOCOL.md` | ✅ v1 + §5 pictures (binary frames) + §6 group texts |
 | Mock relay + fake watch (dev/test) | `test/mock-relay.mjs` | ✅ reference for the real relay |
 | Relay server (Node `ws`, Render) | `relay/`, `render.yaml` | ✅ live (with binary frames): https://tether-relay-wy1m.onrender.com |
-| Wear OS watch app (`com.greywolf.tether`) | `watch/` | ✅ 1.1.0 built + signed; SMS works on hardware, MMS untested on hardware |
+| Wear OS watch app (`com.greywolf.tether`) | `watch/` | ✅ 1.2.0 built + signed; SMS works on hardware, MMS + groups untested on hardware |
 
 ## Web client
 
@@ -31,6 +32,10 @@ Plain HTML/CSS/ES modules, no build step, no dependencies.
   `web/vendor/gifenc.esm.js` + `omggif.js` (MIT, no CDN); only if a GIF can't fit animated is a still frame sent, and you're
   told. Received pictures show inline (animated GIFs play), tap for full size (Save button). Older pictures load as
   thumbnails, full size on tap. Needs watch app 1.1.0+ and the updated relay (the app says so otherwise).
+* **Group texts** (0.4.0 + watch 1.2.0): a group chat is one conversation ("Kyle, Micah +2", group icon, members in the
+  header), each incoming message has the sender's name above it, the list snippet reads "Kyle: lol". Replies go to the
+  whole group as one MMS (text-only allowed). **New** takes several people as chips (or numbers separated by commas) to
+  start a group. Needs the watch's mobile data like pictures. Details and limits: PROTOCOL.md §6.
 * Connection states: waking relay (Render free tier sleeps), connecting, waiting for watch, connected, offline with backoff.
 * End-to-end encrypted (AES-256-GCM, key derived from the pairing code); the relay only sees a room id and sealed frames.
 * Installable PWA (manifest, icons, offline shell). Dark, one accent (teal). Two panes on wide screens, one pane on phones.
@@ -82,6 +87,10 @@ SMIL + pictures + UTF-8 caption, multipart/related), written to `cache/mms/` and
 through `MmsFileProvider` (content:// Uri); sent/failed via PendingIntent. MMS history + parts come from `content://mms`
 (merged with SMS), new incoming MMS are spotted by a ContentObserver, and pictures are streamed on request (`media.request`,
 thumbnails ≤ 360 px JPEG or the original). Carrier limit from `SmsManager.getCarrierConfigValues()` / CarrierConfigManager.
+**Group texts (1.2.0):** MMS are grouped by who is on them (From/To/Cc in `content://mms/<id>/addr`, minus the user's
+number) rather than by `thread_id`, because Android files group MMS under one thread per sender when the messaging app
+doesn't do groups. `Groups.kt` (pure, unit tested) holds the rules; a group without a real Android thread gets the id
+`g:<keys>`. Group sends are one m-send-req with every recipient in To. See PROTOCOL.md §6.
 
 Build (Hark sandbox): `cd watch && ./g.sh build testReleaseUnitTest assembleRelease` (local arm64 SDK, offline Gradle cache).
 Anywhere else: Android Studio / Gradle 8.9 + AGP 8.5.2 with `watch/keystore.properties` (`file=`, `password=`, `alias=tether`).

@@ -26,6 +26,7 @@
     <symbol id="i-check2" viewBox="0 0 20 16"><path d="M1.5 8.5l3 3 7-7M8.5 11.5l7-7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 9.8l1.6 1.7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
     <symbol id="i-alert" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M8 4.5v4.2M8 11v.3" stroke="#0b0d10" stroke-width="1.8" stroke-linecap="round"/></symbol>
     <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="10" r="1.8" fill="currentColor"/><path d="M4.5 17l4.5-4.5 3.5 3.5 2.5-2.5 4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-group" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="16.5" cy="7.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M17 12.6c2.3.2 3.8 1.8 4.3 4.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   </defs>
 </svg>
@@ -95,8 +96,11 @@
         <div id="composeTo" class="compose-to" hidden>
           <label class="to-field">
             <span>To</span>
+            <span id="toChips" class="chips"></span>
             <input id="toInput" type="text" placeholder="Name or number" autocomplete="off" spellcheck="false">
+            <button id="toDone" class="to-done" type="button" hidden>Next</button>
           </label>
+          <div id="toHint" class="to-hint">Add several people (or type numbers separated by commas) to start a group text.</div>
           <div id="toSuggest" class="suggest" role="listbox"></div>
         </div>
         <div id="messages" class="messages" aria-live="polite"></div>

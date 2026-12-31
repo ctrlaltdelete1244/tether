@@ -1,13 +1,13 @@
 // Tether web client — UI. State lives in store.js, wire format in protocol.js, connections in transport.js.
 import { T, STATUS, deriveKeys, importKeyB64, normalizePairCode, formatPairCode, generatePairCode, smsSegments, phoneKey, looksLikePhone,
-  prepareTransfer, DEFAULT_MMS_MAX_BYTES, partsLabel } from "./protocol.js";
-import { Store } from "./store.js";
+  prepareTransfer, DEFAULT_MMS_MAX_BYTES, partsLabel, groupTitle, splitRecipients, uniqueRecipients } from "./protocol.js";
+import { Store, isGroup } from "./store.js";
 import { Media } from "./media.js";
 import { prepareAttachment, attachmentBudget } from "./imaging.js";
 import { RelayTransport, DemoTransport } from "./transport.js";
 import { FakeWatch } from "./demo.js";
 
-const VERSION = "0.3.2";
+const VERSION = "0.4.0";
 const DEFAULT_RELAY = "https://tether-relay-wy1m.onrender.com"; // Render free web service (relay/)
 const OLD_DEFAULT_RELAYS = ["https://tether-relay.onrender.com"]; // placeholder used before the relay was deployed
 const LS_KEY = "tether.v1";
@@ -34,7 +34,8 @@ const store = new Store({ readMarks: loadReadMarks(), saveReadMarks: (m) => {
 let transport = null;
 let conn = { state: "offline", info: {} };
 let route = { view: "list" };        // {view:"list"} | {view:"thread", id} | {view:"new"}
-let composeRecipient = null;          // {address, name} while composing to someone with no thread yet
+let composeRecipient = null;          // {address, name} or {group:true, addresses, names} while composing to people with no thread yet
+let composeChips = [];                // [{address, name}] picked so far on the New message screen
 let lastWarning = null;
 const media = new Media({ send: (p) => send(p), canSend: () => canSend() });
 const liveIds = new Set();            // ids of messages that arrived while open: load their pictures full size
@@ -86,7 +87,16 @@ function fmtPhone(a) {
   if (d.length === 10) return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
   return a || "";
 }
-const displayName = (t) => (t && (store.nameFor(t.address, t.name))) || fmtPhone(t && t.address) || "Unknown";
+function displayName(t) {
+  if (!t) return "Unknown";
+  if (isGroup(t)) return groupTitle(t.addresses.map((a, i) => store.nameFor(a, (t.names && t.names[i]) || null) || fmtPhone(a)));
+  return store.nameFor(t.address, t.name) || fmtPhone(t.address) || "Unknown";
+}
+const firstName = (n) => /\p{L}/u.test(n || "") ? String(n).trim().split(/\s+/)[0] : n;
+function senderLabel(m) { const f = m.from || { address: m.address }; return store.nameFor(f.address, f.name) || fmtPhone(f.address) || "Someone"; }
+function memberLine(addresses, names) { return addresses.map((a, i) => store.nameFor(a, names && names[i]) || fmtPhone(a)).join(", "); }
+function groupAvatar(cls = "") { const el = h("div", { class: "avatar group " + cls, style: "--c: hsl(174 45% 58%)" }); el.append(icon("i-group")); return el; }
+const threadAvatar = (t, cls = "") => isGroup(t) ? groupAvatar(cls) : avatar(displayName(t), t.address, cls);
 function hue(s) { let x = 0; for (const c of String(s)) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x % 360; }
 function avatar(name, address, cls = "") {
   const known = name && !looksLikePhone(name);
@@ -198,7 +208,7 @@ function onRoute() {
   route = parseHash();
   if (tray.length && !(prev.view === route.view && prev.id === route.id) && !(prev.view === "new" && route.view === "thread")) clearTray();
   if (route.view === "thread" && !store.threads.has(route.id) && store.synced) route = { view: "list" };
-  if (route.view !== "new" && prev.view === "new" && !(route.view === "thread")) composeRecipient = null;
+  if (route.view !== "new" && prev.view === "new" && !(route.view === "thread")) { composeRecipient = null; composeChips = []; }
   $("shell").classList.toggle("in-thread", route.view !== "list");
   if (route.view === "thread") openThread(route.id);
   renderList();
@@ -212,7 +222,7 @@ function renderList() {
   const ql = q.toLowerCase();
   list.replaceChildren();
   let threads = store.sortedThreads();
-  if (q) threads = threads.filter(t => displayName(t).toLowerCase().includes(ql) || String(t.address).includes(q) || phoneKey(t.address).includes(phoneKey(q) || "§") || (t.snippet || "").toLowerCase().includes(ql));
+  if (q) threads = threads.filter(t => displayName(t).toLowerCase().includes(ql) || (isGroup(t) ? t.addresses : [t.address]).some(a => String(a).includes(q) || phoneKey(a).includes(phoneKey(q) || "§") || (store.nameFor(a) || "").toLowerCase().includes(ql)) || (t.snippet || "").toLowerCase().includes(ql));
   if (!store.synced && !threads.length) {
     list.append(h("div", { class: "list-empty" }, conn.state === "demo" || conn.state === "connected" ? "Loading conversations…" : "Conversations appear here once your watch connects."));
     return;
@@ -245,10 +255,10 @@ function threadItem(t, q) {
   if (t.lastDir === "out") {
     if (t.lastStatus === STATUS.FAILED) snippet.push(h("span", { class: "fail" }, "Not sent · "));
     else snippet.push("You: ");
-  }
+  } else if (isGroup(t) && t.lastFrom) snippet.push(firstName(store.nameFor(t.lastFrom.address, t.lastFrom.name) || fmtPhone(t.lastFrom.address)) + ": ");
   snippet.push(...[].concat(highlight(t.snippet || "", q)));
   return h("button", { class: `thread-item${active ? " active" : ""}${t.unread ? " unread" : ""}`, role: "listitem", onclick: () => { $("search").value = ""; go("#/t/" + encodeURIComponent(t.id)); } },
-    avatar(name, t.address),
+    threadAvatar(t),
     h("div", { class: "meta" },
       h("div", { class: "top" }, h("span", { class: "name" }, highlight(name, q)), h("span", { class: "time" }, fmtListDate(t.date))),
       h("div", { class: "snippet" }, h("span", { style: "overflow:hidden;text-overflow:ellipsis" }, snippet))),
@@ -283,7 +293,11 @@ function renderThreadPane() {
 function renderThreadHeader() {
   const av = $("threadAvatar"), nm = $("threadName"), sub = $("threadSub");
   if (route.view === "new") {
-    if (composeRecipient) {
+    if (composeRecipient && composeRecipient.group) {
+      av.replaceWith(Object.assign(groupAvatar("sm"), { id: "threadAvatar" }));
+      nm.textContent = groupTitle(composeRecipient.addresses.map((a, i) => composeRecipient.names[i] || fmtPhone(a)));
+      sub.textContent = "New group · " + composeRecipient.addresses.length + " people";
+    } else if (composeRecipient) {
       const name = composeRecipient.name || fmtPhone(composeRecipient.address);
       av.replaceWith(Object.assign(avatar(name, composeRecipient.address, "sm"), { id: "threadAvatar" }));
       nm.textContent = name; sub.textContent = composeRecipient.name ? fmtPhone(composeRecipient.address) : "New conversation";
@@ -296,8 +310,10 @@ function renderThreadHeader() {
   const t = store.threads.get(route.id);
   if (!t) return;
   const name = displayName(t);
-  av.replaceWith(Object.assign(avatar(name, t.address, "sm"), { id: "threadAvatar" }));
+  av.replaceWith(Object.assign(threadAvatar(t, "sm"), { id: "threadAvatar" }));
   nm.textContent = name;
+  if (isGroup(t)) { sub.textContent = memberLine(t.addresses, t.names); sub.title = sub.textContent; return; }
+  sub.removeAttribute("title");
   sub.textContent = store.nameFor(t.address, t.name) ? fmtPhone(t.address) : (canSend() ? "via your watch" : connSummary().text);
 }
 function renderMessages(forceBottom) {
@@ -305,7 +321,8 @@ function renderMessages(forceBottom) {
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   box.replaceChildren();
   if (route.view === "new") {
-    box.append(h("div", { class: "thread-loading" }, composeRecipient ? "Your text goes out from the watch's own number." : "Choose a contact or type a number."));
+    box.append(h("div", { class: "thread-loading" }, composeRecipient ? (composeRecipient.group ? "Your message goes to everyone as one group text (MMS) from the watch's number. Group texts need the watch's mobile data." : "Your text goes out from the watch's own number.")
+      : composeChips.length ? "Add more people for a group, or press Next." : "Choose a contact or type a number."));
     return;
   }
   const id = route.id;
@@ -313,11 +330,19 @@ function renderMessages(forceBottom) {
   if (!store.loaded.has(id) && !list.length) { box.append(h("div", { class: "thread-loading" }, canSend() ? "Loading messages…" : "Messages load when your watch is connected.")); return; }
   if (store.hasMore.get(id)) box.append(h("button", { class: "load-more", onclick: () => loadEarlier(id) }, "Load earlier messages"));
   let lastDay = null;
+  const groupThread = isGroup(store.threads.get(id));
   list.forEach((m, i) => {
     const day = startOfDay(m.date);
-    if (day !== lastDay) { box.append(h("div", { class: "day" }, fmtDay(m.date))); lastDay = day; }
+    let newDay = false;
+    if (day !== lastDay) { box.append(h("div", { class: "day" }, fmtDay(m.date))); lastDay = day; newDay = true; }
+    if (groupThread && m.dir === "in") {
+      const prev = list[i - 1];
+      const sameSender = prev && prev.dir === "in" && !newDay && phoneKey((prev.from || prev).address) === phoneKey((m.from || m).address);
+      if (!sameSender) box.append(h("div", { class: "msg in sender-row" }, h("div", { class: "sender" }, senderLabel(m))));
+    }
     const next = list[i + 1];
-    const grouped = next && next.dir === m.dir && next.dir === "in" && next.date - m.date < 120000 && startOfDay(next.date) === day;
+    const grouped = next && next.dir === m.dir && next.dir === "in" && next.date - m.date < 120000 && startOfDay(next.date) === day
+      && (!groupThread || phoneKey((next.from || next).address) === phoneKey((m.from || m).address));
     const groupedOut = next && m.dir === "out" && next.dir === "out" && next.date - m.date < 120000 && m.status === STATUS.DELIVERED && next.status === STATUS.DELIVERED;
     const [ic, label] = m.dir === "out" ? statusIcon(m.status, m.error) : [null, ""];
     const info = h("div", { class: "info", title: m.error && m.error.code ? "Error: " + m.error.code : null }, fmtTime(m.date), ic ? " · " : null, ic, m.dir === "out" ? label : null);
@@ -399,7 +424,7 @@ function loadEarlier(id) {
 
 // ---------- compose ----------
 function startCompose(address, name) {
-  $("search").value = "";
+  $("search").value = ""; composeChips = [];
   const existing = store.threadByAddress(address);
   if (existing) { go("#/t/" + encodeURIComponent(existing.id)); return; }
   composeRecipient = { address, name: name || store.nameFor(address) };
@@ -408,21 +433,67 @@ function startCompose(address, name) {
 function renderSuggest() {
   const q = $("toInput").value.trim(); const ql = q.toLowerCase();
   const box = $("toSuggest"); box.replaceChildren();
+  renderChips();
+  const typed = splitRecipients(q);
   const hits = [];
+  const picked = new Set(composeChips.map(c => phoneKey(c.address)));
+  const last = typed.length > 1 ? typed[typed.length - 1] : q; const lastL = last.toLowerCase();
   for (const c of store.contacts) {
-    if (q && !(c.name.toLowerCase().includes(ql) || c.numbers.some(n => phoneKey(n).includes(phoneKey(q) || "§")))) continue;
-    for (const n of c.numbers) hits.push({ name: c.name, number: n });
+    if (last && !(c.name.toLowerCase().includes(lastL) || c.numbers.some(n => phoneKey(n).includes(phoneKey(last) || "§")))) continue;
+    for (const n of c.numbers) if (!picked.has(phoneKey(n))) hits.push({ name: c.name, number: n });
   }
-  if (looksLikePhone(q)) box.append(contactItem({ name: "Send to " + fmtPhone(q), number: q }, "", () => pickRecipient(q, null)));
-  for (const c of hits.slice(0, 40)) box.append(contactItem(c, q, () => pickRecipient(c.number, c.name)));
-  if (!hits.length && !looksLikePhone(q)) box.append(h("div", { class: "list-empty" }, store.contacts.length ? "No matching contacts. Type a phone number to text it." : "Type a phone number. Contacts appear once your watch connects."));
+  if (typed.length > 1 && typed.every(looksLikePhone)) box.append(contactItem({ name: `Add ${typed.length} numbers`, number: typed.join(", ") }, "", () => addTyped(q)));
+  else if (looksLikePhone(q)) box.append(contactItem({ name: (composeChips.length ? "Add " : "Send to ") + fmtPhone(q), number: q }, "", () => pickRecipient(q, null)));
+  for (const c of hits.slice(0, 40)) box.append(contactItem(c, last, () => pickRecipient(c.number, c.name)));
+  if (!hits.length && !looksLikePhone(q) && !(typed.length > 1)) box.append(h("div", { class: "list-empty" }, store.contacts.length ? "No matching contacts. Type a phone number to text it." : "Type a phone number. Contacts appear once your watch connects."));
 }
+function renderChips() {
+  $("toChips").replaceChildren(...composeChips.map((c, i) => h("span", { class: "chip" }, h("b", {}, c.name || fmtPhone(c.address)),
+    h("button", { type: "button", "aria-label": "Remove", onclick: (e) => { e.preventDefault(); composeChips.splice(i, 1); renderSuggest(); renderMessages(true); updateDone(); } }, icon("i-x")))));
+  updateDone();
+}
+function updateDone() {
+  const b = $("toDone"); b.hidden = !composeChips.length;
+  b.textContent = composeChips.length > 1 ? `Next · group of ${composeChips.length}` : "Next";
+  $("toInput").placeholder = composeChips.length ? "Add another person" : "Name or number";
+}
+/** Add a contact/number to the recipients on the New message screen. */
 function pickRecipient(address, name) {
   $("toInput").value = "";
-  const existing = store.threadByAddress(address);
-  if (existing) { go("#/t/" + encodeURIComponent(existing.id), true); return; }
-  composeRecipient = { address, name: name || store.nameFor(address) };
+  if (!composeChips.some(c => phoneKey(c.address) === phoneKey(address))) composeChips.push({ address, name: name || store.nameFor(address) });
+  renderSuggest(); renderMessages(true); updateSendButton();
+  $("toInput").focus();
+}
+function addTyped(text) {
+  for (const n of splitRecipients(text)) if (looksLikePhone(n)) pickRecipient(n, null);
+  $("toInput").value = ""; renderSuggest();
+}
+/** Turn the picked chips (plus anything still typed) into the conversation: an existing thread or a new one. */
+function confirmRecipients() {
+  const typed = splitRecipients($("toInput").value).filter(looksLikePhone);
+  for (const n of typed) if (!composeChips.some(c => phoneKey(c.address) === phoneKey(n))) composeChips.push({ address: n, name: store.nameFor(n) });
+  $("toInput").value = "";
+  const list = uniqueRecipients(composeChips.map(c => c.address));
+  if (!list.length) return false;
+  const existing = store.threadByMembers(list);
+  const chips = composeChips; composeChips = [];
+  if (existing) { go("#/t/" + encodeURIComponent(existing.id), true); return true; }
+  composeRecipient = list.length === 1 ? { address: list[0], name: chips[0].name || store.nameFor(list[0]) }
+    : { group: true, addresses: list, names: list.map(a => (chips.find(c => phoneKey(c.address) === phoneKey(a)) || {}).name || store.nameFor(a) || null) };
   renderThreadPane();
+  return true;
+}
+/** Who the composer sends to: one number, or an array for a group. */
+function composeTarget() {
+  if (route.view === "thread") { const t = store.threads.get(route.id); if (!t) return null; return isGroup(t) ? [...t.addresses] : t.address; }
+  if (route.view === "new" && composeRecipient) return composeRecipient.group ? [...composeRecipient.addresses] : composeRecipient.address;
+  return null;
+}
+function groupBlocker(to) {
+  if (!Array.isArray(to)) return null;
+  const w = store.watch;
+  if (conn.state === "demo" || (w && Array.isArray(w.features) && w.features.includes("group"))) return null;
+  return "Group texts need the new watch app (Tether 1.2.0 or newer). Nothing was sent.";
 }
 
 // ---------- attachments (composer tray) ----------
@@ -435,6 +506,7 @@ function mmsCaps() {
 function addFiles(list) {
   const files = [...(list || [])].filter(f => f && (f.type ? f.type.startsWith("image/") : true));
   if (!files.length) { if (list && list.length) toast("Only pictures and GIFs can be sent."); return; }
+  if (route.view === "new" && !composeRecipient && composeChips.length) confirmRecipients();
   const hasTarget = route.view === "thread" || (route.view === "new" && composeRecipient);
   if (!hasTarget) { toast("Pick who to send it to first."); return; }
   const caps = mmsCaps();
@@ -490,7 +562,7 @@ function renderTray() {
 
 function updateSendButton() {
   const text = $("msgInput").value;
-  const hasTarget = route.view === "thread" || (route.view === "new" && composeRecipient);
+  const hasTarget = route.view === "thread" || (route.view === "new" && (composeRecipient || composeChips.length));
   const ready = tray.filter(i => i.status === "ready").length, working = tray.some(i => i.status === "working");
   $("sendBtn").disabled = !(text.trim() || ready) || working || !hasTarget;
   const seg = smsSegments(text);
@@ -507,12 +579,12 @@ function autosize() { const ta = $("msgInput"); ta.style.height = "auto"; ta.sty
 
 async function doSend() {
   const body = $("msgInput").value.trim();
+  if (route.view === "new" && !composeRecipient && composeChips.length) { if (!confirmRecipients()) return; if (route.view !== "new" && route.view !== "thread") return; }
   if (tray.length) return doSendMms(body);
   if (!body) return;
-  let to;
-  if (route.view === "thread") { const t = store.threads.get(route.id); if (!t) return; to = t.address; }
-  else if (route.view === "new" && composeRecipient) to = composeRecipient.address;
-  else return;
+  const to = composeTarget();
+  if (to == null) return;
+  const gb = groupBlocker(to); if (gb) { toast(gb); return; }
   if (!canSend()) { toast(conn.state === "waiting" ? "Your watch isn't connected yet — the text wasn't sent." : "Not connected to your watch — the text wasn't sent."); return; }
   $("msgInput").value = ""; autosize(); updateSendButton();
   const { threadId, payload } = store.addOutgoing(to, body);
@@ -527,12 +599,10 @@ function mmsBlocker() {
 }
 async function doSendMms(body) {
   if (tray.some(i => i.status === "working")) return;
-  let to;
-  if (route.view === "thread") { const t = store.threads.get(route.id); if (!t) return; to = t.address; }
-  else if (route.view === "new" && composeRecipient) to = composeRecipient.address;
-  else return;
+  const to = composeTarget();
+  if (to == null) return;
   if (!canSend()) { toast("Not connected to your watch — nothing was sent."); return; }
-  const block = mmsBlocker(); if (block) { toast(block); return; }
+  const block = groupBlocker(to) || mmsBlocker(); if (block) { toast(block); return; }
   const ready = tray.filter(i => i.status === "ready");
   if (!ready.length) { toast("Those pictures couldn't be prepared. Remove them and try again."); return; }
   const atts = ready.map(i => ({ ...i.att, url: i.url }));
@@ -568,7 +638,7 @@ async function retry(threadId, m) {
     return sendMms(m._retry.to, m._retry.body, m._retry.atts);
   }
   store.removeMessage(threadId, m);
-  const { payload } = store.addOutgoing(m.address, m.body);
+  const { payload } = store.addOutgoing(m.to || m.address, m.body);
   try { await send(payload); } catch (e) { store.failLocal(payload.clientMsgId, "Couldn't reach the watch: " + e.message); }
 }
 
@@ -580,7 +650,8 @@ async function notifyIncoming(thread, message) {
     return;
   }
   const name = displayName(thread);
-  const text = message.body || ("📷 " + (partsLabel(message.parts) || "Picture"));
+  let text = message.body || ("📷 " + (partsLabel(message.parts) || "Picture"));
+  if (isGroup(thread) && message.dir === "in") text = firstName(senderLabel(message)) + ": " + text;
   if (!document.hidden) { toast(h("span", {}, h("b", {}, name), " ", text.length > 80 ? text.slice(0, 80) + "…" : text), () => go("#/t/" + encodeURIComponent(thread.id))); return; }
   if (!settings.notify || !("Notification" in window) || Notification.permission !== "granted") return;
   try {
@@ -701,12 +772,19 @@ $("unpairBtn").addEventListener("click", async () => {
   settings.pair = null; settings.demo = false; saveSettings(); closeSettings();
   stopConnection(); store.reset(); go("#/", true); renderAll();
 });
-$("newBtn").addEventListener("click", () => { composeRecipient = null; go("#/new"); });
+$("newBtn").addEventListener("click", () => { composeRecipient = null; composeChips = []; go("#/new"); });
+$("toDone").addEventListener("click", (e) => { e.preventDefault(); confirmRecipients(); });
 $("backBtn").addEventListener("click", () => { if (history.length > 1 && history.state !== "root") history.back(); else go("#/", true); });
 $("search").addEventListener("input", renderList);
 $("toInput").addEventListener("input", renderSuggest);
 $("toInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { e.preventDefault(); const q = e.target.value.trim(); const first = $("toSuggest").querySelector(".thread-item"); if (first) first.click(); else if (looksLikePhone(q)) pickRecipient(q, null); }
+  if (e.key === "Enter") {
+    e.preventDefault(); const q = e.target.value.trim();
+    if (!q) { if (composeChips.length) confirmRecipients(); return; }
+    if (splitRecipients(q).length > 1) { addTyped(q); return; }
+    const first = $("toSuggest").querySelector(".thread-item"); if (first) first.click(); else if (looksLikePhone(q)) pickRecipient(q, null);
+  } else if (e.key === "," && looksLikePhone(e.target.value.trim())) { e.preventDefault(); pickRecipient(e.target.value.trim(), null); }
+  else if (e.key === "Backspace" && !e.target.value && composeChips.length) { composeChips.pop(); renderSuggest(); renderMessages(true); updateSendButton(); }
 });
 $("msgInput").addEventListener("input", () => { autosize(); updateSendButton(); });
 $("msgInput").addEventListener("keydown", (e) => {

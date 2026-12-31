@@ -102,4 +102,21 @@ class MmsPduTest {
         assertEquals(listOf("application/smil", "image/jpeg"), parts.map { it.ct })
         assertTrue(!String(parts[0].data).contains("<text"))
     }
+
+    @Test fun groupTextHasEveryRecipientInTo() {
+        val pdu = MmsPdu.encodeSendReq(listOf("+1 218 555 0142", "(701) 555-0119", "2185550105"), "pizza at 6?", emptyList(), "Tg1")
+        val (h, parts) = decode(pdu)
+        assertEquals(listOf("+12185550142/TYPE=PLMN", "7015550119/TYPE=PLMN", "2185550105/TYPE=PLMN"), h[MmsPdu.H_TO])
+        assertEquals(listOf("129"), h[MmsPdu.H_FROM]) // insert-address-token: the carrier fills in the watch's number
+        assertEquals(listOf("application/smil", "text/plain"), parts.map { it.ct })
+        assertEquals("pizza at 6?", String(parts[1].data, Charsets.UTF_8))
+        assertTrue(String(parts[0].data).contains("<text src=\"text_0.txt\""))
+    }
+
+    @Test fun groupPictureMessage() {
+        val jpg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 9)
+        val (h, parts) = decode(MmsPdu.encodeSendReq(listOf("2185550142", "7015550119"), null, listOf(MmsPdu.Part("image/jpeg", "a.jpg", jpg, "image0")), "Tg2"))
+        assertEquals(2, h[MmsPdu.H_TO]!!.size)
+        assertEquals(listOf("application/smil", "image/jpeg"), parts.map { it.ct })
+    }
 }

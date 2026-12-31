@@ -162,7 +162,7 @@ test("real relay: send + receive an animated GIF end to end with the fake watch"
   const sendJ = async (p) => c.ws.send(JSON.stringify(await seal(keys.key, "client", p)));
   const nextMsg = async (pred, ms) => { for (;;) { const m = await open(keys.key, "watch", await c.next(f => f.t === "msg", ms)); if (pred(m)) return m; } };
   await sendJ({ type: T.HELLO, clientId: cid, app: "test", version: "0" });
-  assert.deepEqual((await nextMsg(m => m.type === T.HELLO_ACK)).features, ["mms"]);
+  assert.deepEqual((await nextMsg(m => m.type === T.HELLO_ACK)).features, ["mms", "group"]);
   // send: request, then sealed chunks
   const gif = makeAnimatedGif({ w: 200, h: 150, frames: 8, noise: 40 });
   const { meta, chunks } = await prepareTransfer(gif, { mime: "image/gif", width: 200, height: 150 });

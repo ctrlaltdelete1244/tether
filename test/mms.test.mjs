@@ -88,7 +88,7 @@ test("fake watch: hello.ack advertises MMS with the carrier size limit", async (
   const { store, send } = wire();
   await send({ type: T.HELLO, clientId: "c1" });
   await until(() => store.watch);
-  assert.deepEqual(store.watch.features, ["mms"]);
+  assert.deepEqual(store.watch.features, ["mms", "group"]);
   assert.equal(store.watch.mms.maxBytes, 300 * 1024);
 });
 

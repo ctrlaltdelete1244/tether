@@ -28,7 +28,7 @@ class MmsSender(
     private val log: (String) -> Unit,
 ) {
     class Attachment(val mime: String, val name: String, val bytes: ByteArray)
-    private class Pending(val clientMsgId: String, val to: String, val file: File, val started: Long, var threadId: String, var msgId: String) {
+    private class Pending(val clientMsgId: String, val to: List<String>, val file: File, val started: Long, var threadId: String, var msgId: String) {
         var done = false; var timeout: Runnable? = null
     }
     private val pending = HashMap<String, Pending>()
@@ -67,36 +67,42 @@ class MmsSender(
         val o = JSONObject().put("type", "sms.status").put("clientMsgId", clientMsgId).put("status", st)
         if (p != null) {
             o.put("threadId", p.threadId).put("msgId", p.msgId).put("date", p.started)
-            if (withThread) p.threadId.toLongOrNull()?.let { o.put("thread", repo.thread(it, p.to)) }
+            if (withThread && !p.threadId.startsWith("new:")) o.put("thread", repo.thread(p.threadId, p.to.first()))
         }
         if (code != null) o.put("error", JSONObject().put("code", code).put("message", message ?: "This picture message didn't send."))
         emit(o)
     }
 
-    fun send(clientMsgId: String, toRaw: String, body: String, atts: List<Attachment>) {
-        val to = toRaw.trim()
-        val digits = to.filter { it.isDigit() }
-        if (digits.length < 3) { status(null, clientMsgId, "failed", "bad_number", "That doesn't look like a phone number."); return }
+    fun send(clientMsgId: String, toRaw: String, body: String, atts: List<Attachment>) = send(clientMsgId, listOf(toRaw), body, atts)
+
+    /** One MMS to everyone in `toRaw` (a group message when there are 2+). Text-only is fine: it goes as a text/plain part. */
+    fun send(clientMsgId: String, toRaw: List<String>, body: String, atts: List<Attachment>) {
+        val to = Groups.cleanRecipients(toRaw)
+        if (to.isEmpty()) { status(null, clientMsgId, "failed", "bad_number", "That doesn't look like a phone number."); return }
+        if (body.isBlank() && atts.isEmpty()) { status(null, clientMsgId, "failed", "bad_request", "There's nothing to send."); return }
+        val group = to.size >= 2
+        val what = if (atts.isEmpty()) "group text" else if (group) "group picture message" else "picture"
         if (ctx.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
             status(null, clientMsgId, "failed", "no_permission", "Tether on the watch doesn't have permission to send messages. Open Tether on the watch and allow SMS."); return
         }
         val caps = caps()
-        if (!caps.optBoolean("enabled", true)) { status(null, clientMsgId, "failed", "mms_unsupported", "Picture messages are turned off for this carrier on the watch."); return }
+        if (!caps.optBoolean("enabled", true)) { status(null, clientMsgId, "failed", "mms_unsupported", "Picture and group messages (MMS) are turned off for this carrier on the watch."); return }
         val pdu = try {
-            MmsPdu.encodeSendReq(listOf(to), body.ifBlank { null }, atts.mapIndexed { i, a -> MmsPdu.Part(a.mime, a.name.ifBlank { "image$i" }, a.bytes, "image$i") },
+            MmsPdu.encodeSendReq(to, body.ifBlank { null }, atts.mapIndexed { i, a -> MmsPdu.Part(a.mime, a.name.ifBlank { "image$i" }, a.bytes, "image$i") },
                 "T" + java.lang.Long.toHexString(System.currentTimeMillis()) + Integer.toHexString(reqCodes.incrementAndGet()), System.currentTimeMillis() / 1000)
-        } catch (e: Exception) { status(null, clientMsgId, "failed", "generic_failure", "The watch couldn't build this picture message (${e.javaClass.simpleName})."); return }
+        } catch (e: Exception) { status(null, clientMsgId, "failed", "generic_failure", "The watch couldn't build this $what (${e.javaClass.simpleName})."); return }
         val max = caps.optInt("maxBytes", DEFAULT_MAX_BYTES)
         if (pdu.size > max + max / 20) {
             status(null, clientMsgId, "failed", "mms_too_big", "This picture message is ${pdu.size / 1024} KB; your carrier allows ${max / 1024} KB. Try a smaller picture."); return
         }
         val file = File(MmsFileProvider.dir(ctx), "send-" + clientMsgId.filter { it.isLetterOrDigit() }.take(40) + ".pdu")
         try { file.writeBytes(pdu) } catch (e: Exception) { status(null, clientMsgId, "failed", "generic_failure", "The watch is out of storage for this picture."); return }
-        val tid = repo.threadIdFor(to)?.toString() ?: "new:$digits"
+        val tid = (if (group) repo.groupThreadIdFor(to) else repo.threadIdFor(to.first()))?.toString()
+            ?: if (group) Groups.virtualId(to) else "new:${to.first().filter { it.isDigit() }}"
         val p = Pending(clientMsgId, to, file, System.currentTimeMillis(), tid, "pending:$clientMsgId")
         pending[clientMsgId] = p
         status(p, clientMsgId, "queued", withThread = true)
-        log("Sending picture to ${repo.nameFor(to) ?: to} (${pdu.size / 1024} KB)")
+        log("Sending $what to ${label(to)} (${pdu.size / 1024} KB)")
         val intent = Intent(ctx, SmsResultReceiver::class.java).setAction(ACTION_MMS_SENT).putExtra(SmsSender.EXTRA_ID, clientMsgId)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
         val pi = PendingIntent.getBroadcast(ctx, reqCodes.incrementAndGet(), intent, flags)
@@ -110,6 +116,8 @@ class MmsSender(
         p.timeout = Runnable { if (!p.done) fail(p, "timeout", "The watch didn't confirm the picture message within 3 minutes. It may still go out; check before resending.") }
             .also { handler.postDelayed(it, 180_000) }
     }
+
+    private fun label(to: List<String>) = if (to.size == 1) (repo.nameFor(to[0]) ?: to[0]) else Groups.title(to.map { repo.nameFor(it) ?: it })
 
     private fun fail(p: Pending, code: String, message: String) {
         if (p.done) return
@@ -133,7 +141,7 @@ class MmsSender(
             handler.postDelayed({
                 repo.findRecentSentMms(p.to, p.started)?.let { row -> p.msgId = row.optString("id", p.msgId); p.threadId = row.optString("threadId", p.threadId) }
                 status(p, id, "sent", withThread = true)
-                log("Picture sent to ${repo.nameFor(p.to) ?: p.to}")
+                log("Sent to ${label(p.to)}")
             }, 600)
         } else {
             val http = intent.getIntExtra(SmsManager.EXTRA_MMS_HTTP_STATUS, 0)

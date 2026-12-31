@@ -1,6 +1,6 @@
 # Put Tether on your Galaxy Watch4 (Windows laptop, nothing to install)
 
-> **Already have Tether 1.0.0 on the watch? Upgrade to 1.1.0 (pictures & GIFs) in 5 steps:**
+> **Already have Tether on the watch? Upgrade to 1.2.0 (group texts) in 5 steps:**
 > 1. Download the new APK (link below) into the same `platform-tools` folder as `adb.exe` (if Windows names it
 >    `tether-watch (1).apk`, delete the old one first and rename it to `tether-watch.apk`).
 > 2. Watch: **Developer options → Wireless debugging → Pair new device** → `adb pair IP:PAIRPORT` and type the 6-digit code.
@@ -10,10 +10,15 @@
 >    adb -s IP:PORT install -r tether-watch.apk
 >    ```
 >    Wait for **Success**. Your pairing code and settings stay; no need to pair the browser again.
-> 5. Open Tether on the watch once so it reconnects, then reload the web page (it updates itself to 0.3.0).
+> 5. Open Tether on the watch once so it reconnects, then reload the web page (it updates itself to 0.4.0; if it still
+>    says 0.3.x in Settings, reload once more).
 >
-> **Pictures need the watch's mobile data (LTE) on** — MMS goes through the carrier's picture server over mobile data,
-> even when the watch is on Wi-Fi.
+> **Pictures and group texts need the watch's mobile data (LTE) on** — both are MMS, which goes through the carrier's
+> picture server over mobile data, even when the watch is on Wi-Fi.
+>
+> **What 1.2.0 changes:** a group chat now shows up as **one** conversation (named like "Kyle, Micah +2") with each
+> person's name above their messages, instead of one conversation per person. Replying in it sends one group message to
+> everyone, and **New** lets you add several people (or type numbers separated by commas) to start a group.
 
 You'll use Google's own **adb** tool straight out of a zip file. Nothing gets installed on the laptop, and you delete the
 folder at the end. Takes about 10–15 minutes the first time.
@@ -21,7 +26,8 @@ folder at the end. Takes about 10–15 minutes the first time.
 **You need:** your Windows laptop and the watch on the **same Wi-Fi network** (home Wi-Fi works; school, hotel or guest
 networks often block this), the watch charged above ~30%, and the Tether watch app file:
 
-**Tether watch APK 1.1.0 — pictures & GIFs (direct download):** https://drive.usercontent.google.com/download?id=1WTPfISkjuYRx23GmIrVHYImQQx6mKAX5&export=download&confirm=t
+**Tether watch APK 1.2.0 — group texts + pictures & GIFs (direct download):** https://drive.usercontent.google.com/download?id=17K0bUoosse3hFelwQOpl8y87K8bFuXvp&export=download&confirm=t
+(versionCode 3, SHA-256 `b1c7f799a7723973fc7887b4bdb49de4806af8bb624842fd788e01bc7289d48c`. Older 1.1.0: https://drive.usercontent.google.com/download?id=1WTPfISkjuYRx23GmIrVHYImQQx6mKAX5&export=download&confirm=t)
 
 ---
 

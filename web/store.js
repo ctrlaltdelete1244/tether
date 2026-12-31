@@ -1,5 +1,5 @@
 // Client-side state: threads, messages, contacts, pending sends. Pure logic (no DOM) so it can be unit tested in Node.
-import { T, STATUS, phoneKey, partsLabel } from "./protocol.js";
+import { T, STATUS, phoneKey, partsLabel, memberKey, uniqueRecipients, groupTitle } from "./protocol.js";
 
 const RANK = { sending: -1, queued: 0, sent: 1, delivered: 2 };
 
@@ -36,11 +36,28 @@ export class Store {
     const c = this.contactFor(address);
     return (c && c.name) || fallback || null;
   }
+  /** The 1:1 thread with this number (never a group thread). */
   threadByAddress(address) {
     const k = phoneKey(address);
-    for (const t of this.threads.values()) if (phoneKey(t.address) === k) return t;
+    for (const t of this.threads.values()) if (!isGroup(t) && phoneKey(t.address) === k) return t;
     return null;
   }
+  /** The thread with exactly these people: a 1:1 thread for one address, the group thread for 2+. */
+  threadByMembers(addresses) {
+    const list = uniqueRecipients(addresses);
+    if (list.length <= 1) return list.length ? this.threadByAddress(list[0]) : null;
+    const k = memberKey(list);
+    for (const t of this.threads.values()) if (isGroup(t) && memberKey(t.addresses) === k) return t;
+    return null;
+  }
+  /** Display title: contact name / number for 1:1, "Kyle, Micah +2" for a group. */
+  titleFor(t) {
+    if (!t) return "Unknown";
+    if (isGroup(t)) return groupTitle(t.addresses.map((a, i) => this.nameFor(a, (t.names && t.names[i]) || null) || a));
+    return this.nameFor(t.address, t.name) || t.address || "Unknown";
+  }
+  /** Name for the sender of an incoming group message. */
+  senderName(from) { return from ? (this.nameFor(from.address, from.name) || from.address || "") : ""; }
   sortedThreads() { return [...this.threads.values()].sort((a, b) => (b.date || 0) - (a.date || 0)); }
   totalUnread() { let n = 0; for (const t of this.threads.values()) n += t.unread || 0; return n; }
 
@@ -80,7 +97,7 @@ export class Store {
     const t = this.threads.get(threadId); const list = this.messages.get(threadId);
     if (!t || !list || !list.length) return;
     const last = list[list.length - 1];
-    if (!t.date || last.date >= t.date) Object.assign(t, { snippet: snippetOf(last), date: last.date, lastDir: last.dir, lastStatus: last.status || null });
+    if (!t.date || last.date >= t.date) Object.assign(t, { snippet: snippetOf(last), date: last.date, lastDir: last.dir, lastStatus: last.status || null, lastFrom: last.dir === "in" && last.from ? last.from : null });
   }
   _moveThread(fromId, toId) {
     if (fromId === toId) return;
@@ -105,6 +122,11 @@ export class Store {
         this.emit("contacts"); this.emit("threads"); break;
       case T.SYNC:
         for (const s of msg.threads || []) this._upsertThread(s);
+        // a group can change id (virtual "g:…" → a real Android thread after the first group send): fold old copies in
+        for (const s of msg.threads || []) if (isGroup(s)) {
+          const k = memberKey(s.addresses);
+          for (const t of [...this.threads.values()]) if (t.id !== s.id && isGroup(t) && memberKey(t.addresses) === k && !String(t.id).startsWith("new:")) this._moveThread(t.id, s.id);
+        }
         this.synced = true;
         this.emit("threads"); break;
       case T.THREAD: {
@@ -156,23 +178,35 @@ export class Store {
   }
 
   // ---------- local actions ----------
-  /** Adds an outgoing message locally; returns the SEND payload to transmit. */
+  /**
+   * Adds an outgoing message locally; returns the payload to transmit. `to` is one number, or an array for a group:
+   * a group text goes out as one MMS (mms.send with to:[…] and no attachments).
+   */
   addOutgoing(to, body) {
     const clientMsgId = this.uid();
-    let t = this.threadByAddress(to);
+    const list0 = uniqueRecipients(Array.isArray(to) ? to : [to]);
+    const group = list0.length >= 2;
+    let t = this.threadByMembers(list0);
     if (!t) {
-      const id = "new:" + phoneKey(to);
-      t = this.threads.get(id) || { id, address: to, name: this.nameFor(to), provisional: true, unread: 0 };
+      const id = "new:" + (group ? "g:" + memberKey(list0) : phoneKey(list0[0]));
+      t = this.threads.get(id) || (group
+        ? { id, address: list0[0], isGroup: true, addresses: list0, name: null, provisional: true, unread: 0 }
+        : { id, address: list0[0], name: this.nameFor(list0[0]), provisional: true, unread: 0 });
       this.threads.set(id, t);
       this.loaded.add(id);
     }
-    const m = { id: null, clientMsgId, threadId: t.id, address: t.address, body, date: this.now(), dir: "out", status: "sending" };
+    const recips = isGroup(t) ? [...t.addresses] : [t.address];
+    const m = { id: null, clientMsgId, threadId: t.id, address: recips[0], body, date: this.now(), dir: "out", status: "sending" };
+    if (recips.length > 1) { m.to = recips; m.group = true; }
     const list = this.messages.get(t.id) || [];
     list.push(m); this.messages.set(t.id, list);
     this.pending.set(clientMsgId, m);
-    Object.assign(t, { snippet: body, date: m.date, lastDir: "out", lastStatus: "sending" });
+    Object.assign(t, { snippet: body, date: m.date, lastDir: "out", lastStatus: "sending", lastFrom: null });
     this.emit("messages", t.id); this.emit("threads");
-    return { threadId: t.id, payload: { type: T.SEND, clientMsgId, to: t.address, body } };
+    const payload = recips.length > 1
+      ? { type: T.MMS_SEND, clientMsgId, to: recips, body, attachments: [] }
+      : { type: T.SEND, clientMsgId, to: t.address, body };
+    return { threadId: t.id, payload };
   }
   /**
    * Adds an outgoing picture message. `attachments` = [{meta, url, mime, width, height}] where meta is the transfer
@@ -185,7 +219,7 @@ export class Store {
     const t = this.threads.get(m.threadId);
     if (t) t.snippet = snippetOf(m);
     this.emit("messages", m.threadId); this.emit("threads");
-    return { threadId: m.threadId, msg: m, payload: { type: T.MMS_SEND, clientMsgId: m.clientMsgId, to: m.address, body: body || "", attachments: attachments.map(a => a.meta) } };
+    return { threadId: m.threadId, msg: m, payload: { type: T.MMS_SEND, clientMsgId: m.clientMsgId, to: m.to || m.address, body: body || "", attachments: attachments.map(a => a.meta) } };
   }
   failLocal(clientMsgId, message) {
     this._status({ clientMsgId, status: STATUS.FAILED, error: { code: "not_connected", message } });
@@ -211,6 +245,8 @@ export class Store {
     return true;
   }
 }
+
+export function isGroup(t) { return !!(t && t.isGroup && Array.isArray(t.addresses) && t.addresses.length >= 2); }
 
 export function snippetOf(m) {
   if (!m) return "";

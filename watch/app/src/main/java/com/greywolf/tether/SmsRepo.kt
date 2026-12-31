@@ -12,7 +12,7 @@ import org.json.JSONObject
 
 /**
  * Reads SMS history (Telephony provider) and contact names (Contacts provider) into PROTOCOL.md shapes:
- *   Thread  = {id, address, name|null, snippet, date, unread, lastDir, lastStatus}
+ *   Thread  = {id, address, name|null, snippet, date, unread, lastDir, lastStatus, isGroup?, addresses?, names?, lastFrom?}
  *   Message = {id, threadId, address, body, date, dir, status?, error?, read?}
  * Picture messages (MMS) come from content://mms: Message gets `parts:[{id, mime, name?, width?, height?}]` and `kind:"mms"`,
  * with id "mms:<row id>" so it can't clash with SMS ids.
@@ -67,75 +67,252 @@ class SmsRepo(private val ctx: Context) {
         put("read", r.type != Telephony.Sms.MESSAGE_TYPE_INBOX || r.read)
     }
 
-    /** Newest threads first, built from the newest ~3000 SMS rows and ~600 MMS rows. */
+    // ---------- conversations (1:1 and group, PROTOCOL.md §6) ----------
+    /** One entry of a conversation: an SMS row or an MMS row. */
+    private class Item(val date: Long, val sms: Row?, val mms: MmsRow?) {
+        val unread get() = (sms != null && sms.type == Telephony.Sms.MESSAGE_TYPE_INBOX && !sms.read) || (mms != null && mms.box == Telephony.Mms.MESSAGE_BOX_INBOX && !mms.read)
+    }
+
+    /** Newest threads first, built from the newest ~3000 SMS rows and ~600 MMS rows. Group MMS are gathered into one thread. */
     fun threads(limit: Int): JSONArray {
         val rows = query(null, null, "${Telephony.Sms.DATE} DESC LIMIT 3000")
-        val order = LinkedHashMap<Long, Row>()
-        val unread = HashMap<Long, Int>()
-        for (r in rows) {
-            if (r.threadId !in order) order[r.threadId] = r
-            if (r.type == Telephony.Sms.MESSAGE_TYPE_INBOX && !r.read) unread[r.threadId] = (unread[r.threadId] ?: 0) + 1
+        val mmsRows = mmsQuery(null, null, "${Telephony.Mms.DATE} DESC LIMIT 600")
+        refreshSelf(rows, mmsRows)
+        class Conv { var last: Item? = null; var unread = 0; var members: List<String>? = null }
+        val convs = HashMap<String, Conv>()
+        fun add(id: String, it: Item, members: List<String>?) {
+            val c = convs.getOrPut(id) { Conv() }
+            if (c.last == null || it.date > c.last!!.date) c.last = it
+            if (it.unread) c.unread++
+            if (members != null && c.members == null) c.members = members
         }
-        val mmsLast = HashMap<Long, MmsRow>()
-        for (m in mmsQuery(null, null, "${Telephony.Mms.DATE} DESC LIMIT 600")) {
-            if (m.threadId !in mmsLast) mmsLast[m.threadId] = m
-            if (m.box == Telephony.Mms.MESSAGE_BOX_INBOX && !m.read) unread[m.threadId] = (unread[m.threadId] ?: 0) + 1
+        for (r in rows) add(r.threadId.toString(), Item(r.date, r, null), null)
+        for (m in mmsRows) {
+            val mem = membersOf(m)
+            add(conversationIdFor(m, mem), Item(m.dateMs, null, m), if (mem.size >= 2) mem else null)
         }
-        // thread id -> date of its newest message (SMS or MMS)
-        val dates = HashMap<Long, Long>()
-        for ((tid, r) in order) dates[tid] = r.date
-        for ((tid, m) in mmsLast) if (m.dateMs > (dates[tid] ?: 0)) dates[tid] = m.dateMs
         val out = JSONArray()
-        for ((tid, _) in dates.entries.sortedByDescending { it.value }) {
+        for ((id, c) in convs.entries.sortedByDescending { it.value.last!!.date }) {
             if (out.length() >= limit) break
-            val sms = order[tid]; val mms = mmsLast[tid]
-            out.put(if (mms != null && (sms == null || mms.dateMs > sms.date)) mmsThreadJson(tid, mms, unread[tid] ?: 0, sms?.address)
-                    else threadJson(tid, sms!!, unread[tid] ?: 0))
+            out.put(convJson(id, c.last!!, c.unread, c.members ?: groupMembersFor(id), null))
         }
         return out
     }
 
-    private fun threadJson(tid: Long, last: Row, unread: Int) = JSONObject().apply {
-        put("id", tid.toString()); put("address", last.address); put("name", nameFor(last.address) ?: JSONObject.NULL)
-        put("snippet", last.body); put("date", last.date); put("unread", unread)
-        put("lastDir", dir(last.type)); put("lastStatus", status(last) ?: JSONObject.NULL)
+    /** Thread JSON for one conversation. `members` (≥ 2) makes it a group thread. */
+    private fun convJson(id: String, last: Item, unread: Int, members: List<String>?, fallbackAddress: String?): JSONObject {
+        val o = JSONObject()
+        val isGroup = members != null && members.size >= 2
+        val msg = if (last.mms != null) mmsJson(last.mms, convId = id) else null
+        val lastAddr = last.sms?.address ?: msg?.optString("address").orEmpty().ifEmpty { fallbackAddress ?: "" }
+        o.put("id", id)
+        if (isGroup) {
+            val ordered = Groups.stableOrder(members!!)
+            val names = ordered.map { nameFor(it) }
+            o.put("address", ordered.first())
+            o.put("name", Groups.title(ordered.mapIndexed { i, a -> names[i] ?: a }))
+            o.put("isGroup", true).put("addresses", JSONArray(ordered))
+            o.put("names", JSONArray(names.map { it ?: JSONObject.NULL }))
+        } else {
+            o.put("address", lastAddr); o.put("name", nameFor(lastAddr) ?: JSONObject.NULL)
+        }
+        if (last.sms != null) {
+            o.put("snippet", last.sms.body).put("date", last.sms.date).put("lastDir", dir(last.sms.type)).put("lastStatus", status(last.sms) ?: JSONObject.NULL)
+        } else {
+            o.put("snippet", mmsSnippet(msg!!)).put("date", last.date).put("lastDir", msg.optString("dir"))
+                .put("lastStatus", if (msg.has("status")) msg.getString("status") else JSONObject.NULL)
+            if (isGroup && msg.optString("dir") == "in") msg.optJSONObject("from")?.let { o.put("lastFrom", it) }
+        }
+        o.put("unread", unread)
+        return o
     }
 
-    /** Summary of one thread (used with sms.incoming / sms.status). */
-    fun thread(threadId: Long, fallbackAddress: String): JSONObject {
-        val rows = query("${Telephony.Sms.THREAD_ID} = ?", arrayOf(threadId.toString()), "${Telephony.Sms.DATE} DESC LIMIT 200")
-        val mms = mmsQuery("${Telephony.Mms.THREAD_ID} = ?", arrayOf(threadId.toString()), "${Telephony.Mms.DATE} DESC LIMIT 50")
-        val unread = rows.count { it.type == Telephony.Sms.MESSAGE_TYPE_INBOX && !it.read } + mms.count { it.box == Telephony.Mms.MESSAGE_BOX_INBOX && !it.read }
-        val lastMms = mms.firstOrNull()
-        if (lastMms != null && (rows.isEmpty() || lastMms.dateMs > rows[0].date)) return mmsThreadJson(threadId, lastMms, unread, rows.firstOrNull()?.address ?: fallbackAddress)
-        if (rows.isEmpty()) return JSONObject().apply {
-            put("id", threadId.toString()); put("address", fallbackAddress); put("name", nameFor(fallbackAddress) ?: JSONObject.NULL)
+    /** Summary of one thread (used with sms.incoming / sms.status). `threadId` may be a group id ("g:…"). */
+    fun thread(threadId: String, fallbackAddress: String): JSONObject {
+        val (items, _) = collect(threadId, null, 50)
+        val members = groupMembersFor(threadId) ?: items.firstNotNullOfOrNull { it.mms?.let { m -> membersOf(m).takeIf { l -> l.size >= 2 } } }
+        if (items.isEmpty()) return JSONObject().apply {
+            put("id", threadId)
+            if (members != null && members.size >= 2) {
+                val ordered = Groups.stableOrder(members)
+                put("address", ordered.first()); put("isGroup", true); put("addresses", JSONArray(ordered))
+                put("name", Groups.title(ordered.map { nameFor(it) ?: it }))
+            } else { put("address", fallbackAddress); put("name", nameFor(fallbackAddress) ?: JSONObject.NULL) }
             put("snippet", ""); put("date", System.currentTimeMillis()); put("unread", 0); put("lastDir", "out"); put("lastStatus", JSONObject.NULL)
         }
-        return threadJson(threadId, rows[0], unread)
+        return convJson(threadId, items.first(), items.count { it.unread }, members, fallbackAddress)
     }
+    fun thread(threadId: Long, fallbackAddress: String) = thread(threadId.toString(), fallbackAddress)
 
     /** Messages with date < before (if given), newest `limit`, returned oldest first. */
     fun messages(threadId: String, before: Long?, limit: Int): Pair<JSONArray, Boolean> {
-        val tid = threadId.toLongOrNull() ?: return JSONArray() to false
-        val sel = StringBuilder("${Telephony.Sms.THREAD_ID} = ?")
-        val args = arrayListOf(tid.toString())
-        if (before != null) { sel.append(" AND ${Telephony.Sms.DATE} < ?"); args += before.toString() }
-        val rows = query(sel.toString(), args.toTypedArray(), "${Telephony.Sms.DATE} DESC LIMIT ${limit + 1}")
-        val msel = StringBuilder("${Telephony.Mms.THREAD_ID} = ?")
-        val margs = arrayListOf(tid.toString())
-        if (before != null) { msel.append(" AND ${Telephony.Mms.DATE} < ?"); margs += ((before + 999) / 1000).toString() }
-        val mrows = mmsQuery(msel.toString(), margs.toTypedArray(), "${Telephony.Mms.DATE} DESC LIMIT ${limit + 1}")
-            .filter { before == null || it.dateMs < before }
-        // merge newest-first, keep `limit`
-        val merged = ArrayList<Pair<Long, Any>>(rows.size + mrows.size)
-        rows.forEach { merged += it.date to it }; mrows.forEach { merged += it.dateMs to it }
-        merged.sortByDescending { it.first }
-        val hasMore = merged.size > limit
+        val (items, more) = collect(threadId, before, limit)
         val arr = JSONArray()
         var sized = 0
-        for ((_, r) in merged.take(limit).asReversed()) arr.put(if (r is Row) msgJson(r) else mmsJson(r as MmsRow, withSizes = sized++ < 40))
-        return arr to hasMore
+        for (it in items.take(limit).asReversed()) arr.put(if (it.sms != null) msgJson(it.sms) else mmsJson(it.mms!!, withSizes = sized++ < 40, convId = threadId))
+        return arr to more
+    }
+
+    /** Newest first (up to limit + 1 when there is more) and whether there is more. */
+    private fun collect(threadId: String, before: Long?, limit: Int): Pair<List<Item>, Boolean> {
+        val gkeys = groupKeysFor(threadId)
+        val items = ArrayList<Item>()
+        var more = false
+        val beforeSec = before?.let { ((it + 999) / 1000).toString() }
+        if (gkeys == null) {
+            val tid = threadId.toLongOrNull() ?: return emptyList<Item>() to false
+            val sel = StringBuilder("${Telephony.Sms.THREAD_ID} = ?"); val args = arrayListOf(tid.toString())
+            if (before != null) { sel.append(" AND ${Telephony.Sms.DATE} < ?"); args += before.toString() }
+            query(sel.toString(), args.toTypedArray(), "${Telephony.Sms.DATE} DESC LIMIT ${limit + 1}").forEach { items += Item(it.date, it, null) }
+            val msel = StringBuilder("${Telephony.Mms.THREAD_ID} = ?"); val margs = arrayListOf(tid.toString())
+            if (beforeSec != null) { msel.append(" AND ${Telephony.Mms.DATE} < ?"); margs += beforeSec }
+            val rawLimit = limit + 1 + 40
+            val raw = mmsQuery(msel.toString(), margs.toTypedArray(), "${Telephony.Mms.DATE} DESC LIMIT $rawLimit")
+            raw.filter { (before == null || it.dateMs < before) && membersOf(it).size < 2 }.forEach { items += Item(it.dateMs, null, it) }
+            if (raw.size == rawLimit) more = true
+        } else {
+            // Group: MMS from the real group thread (if any) and from each member's own thread (where split copies land).
+            val recips = recipients()
+            val tids = LinkedHashSet<Long>()
+            threadId.toLongOrNull()?.let { tids += it }
+            for ((tid, addrs) in recips) {
+                val keys = Groups.minusSelf(addrs, selfKeys).map { Groups.key(it) }.toSet()
+                if (keys.isNotEmpty() && gkeys.containsAll(keys)) tids += tid
+            }
+            val sel = StringBuilder(); val args = ArrayList<String>()
+            if (tids.isNotEmpty() && recips.isNotEmpty()) sel.append("${Telephony.Mms.THREAD_ID} IN (${tids.joinToString(",")})")
+            if (beforeSec != null) { if (sel.isNotEmpty()) sel.append(" AND "); sel.append("${Telephony.Mms.DATE} < ?"); args += beforeSec }
+            val rawLimit = ((limit + 1) * 3 + 60).coerceAtMost(900)
+            val raw = mmsQuery(sel.toString().ifEmpty { null }, args.toTypedArray().ifEmpty { null }, "${Telephony.Mms.DATE} DESC LIMIT $rawLimit")
+            val gk = gkeys.sorted().joinToString(".")
+            raw.filter { (before == null || it.dateMs < before) && Groups.groupKey(membersOf(it)) == gk }.forEach { items += Item(it.dateMs, null, it) }
+            if (raw.size == rawLimit) more = true
+        }
+        items.sortByDescending { it.date }
+        if (items.size > limit) more = true
+        return items.take(limit + 1) to more
+    }
+
+    // ---------- group bookkeeping ----------
+    private val addrCache = HashMap<Long, List<Groups.Addr>>()
+    private var recipCache: Map<Long, List<String>> = emptyMap()
+    private var recipAt = 0L
+    private var groupThreadByKey: Map<String, Long> = emptyMap()
+    /** The user's own number(s) as keys: from the SIM when it reports it, else guessed from MMS address rows. */
+    var selfKeys: Set<String> = emptySet()
+        private set
+    private var selfAt = 0L
+    /** Set by the service from TelephonyManager / SubscriptionManager. */
+    var ownNumber: String? = null
+        set(v) { if (v != field) { field = v; selfAt = 0 } }
+
+    /** From/To/Cc rows of one MMS (cached; they never change once the message is complete). */
+    fun mmsAddrs(mid: Long): List<Groups.Addr> {
+        addrCache[mid]?.let { return it }
+        val out = ArrayList<Groups.Addr>()
+        try {
+            cr.query(Uri.parse("content://mms/$mid/addr"), arrayOf("address", "type"), null, null, null)?.use { c ->
+                while (c.moveToNext()) out += Groups.Addr(c.getString(0) ?: continue, c.getInt(1))
+            }
+        } catch (e: Exception) { }
+        if (out.any { it.type != Groups.FROM }) { if (addrCache.size > 4000) addrCache.clear(); addrCache[mid] = out }
+        return out
+    }
+
+    fun membersOf(m: MmsRow): List<String> {
+        if (selfAt == 0L) refreshSelf(null, null)
+        return Groups.members(mmsAddrs(m.id), selfKeys)
+    }
+
+    /** Android thread id -> its recipients (content://mms-sms canonical addresses; never includes the user). */
+    fun recipients(): Map<Long, List<String>> {
+        val now = System.currentTimeMillis()
+        if (now - recipAt < 30_000) return recipCache
+        val canon = HashMap<Long, String>()
+        val out = HashMap<Long, List<String>>()
+        try {
+            cr.query(Uri.parse("content://mms-sms/canonical-addresses"), arrayOf("_id", "address"), null, null, null)?.use { c ->
+                while (c.moveToNext()) canon[c.getLong(0)] = c.getString(1) ?: ""
+            }
+            cr.query(Uri.parse("content://mms-sms/conversations?simple=true"), arrayOf("_id", "recipient_ids"), null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val ids = (c.getString(1) ?: "").split(' ').mapNotNull { it.toLongOrNull() }
+                    out[c.getLong(0)] = ids.mapNotNull { canon[it] }.filter { it.isNotBlank() }
+                }
+            }
+        } catch (e: Exception) { }
+        recipCache = out; recipAt = now
+        rebuildGroupIndex()
+        return out
+    }
+
+    private fun rebuildGroupIndex() {
+        val idx = HashMap<String, Long>()
+        for ((tid, addrs) in recipCache) {
+            val mem = Groups.minusSelf(addrs, selfKeys)
+            if (mem.size >= 2) { val k = Groups.groupKey(mem); val prev = idx[k]; if (prev == null || tid > prev) idx[k] = tid }
+        }
+        groupThreadByKey = idx
+    }
+
+    fun invalidateRecipients() { recipAt = 0 }
+
+    /** Which conversation an MMS belongs to: its own thread, the real group thread, or a virtual "g:" group. */
+    fun conversationIdFor(m: MmsRow, members: List<String> = membersOf(m)): String {
+        if (members.size < 2) return m.threadId.toString()
+        val gk = Groups.groupKey(members)
+        val recips = recipients()
+        recips[m.threadId]?.let { own -> if (Groups.groupKey(Groups.minusSelf(own, selfKeys)) == gk) return m.threadId.toString() }
+        groupThreadByKey[gk]?.let { return it.toString() }
+        return Groups.PREFIX + gk
+    }
+
+    /** Group keys of a thread id, or null for a 1:1 thread. */
+    private fun groupKeysFor(threadId: String): Set<String>? {
+        Groups.keysOf(threadId)?.let { return it }
+        val tid = threadId.toLongOrNull() ?: return null
+        val mem = Groups.minusSelf(recipients()[tid] ?: return null, selfKeys)
+        return if (mem.size >= 2) mem.map { Groups.key(it) }.toSet() else null
+    }
+
+    /** Member addresses of a group thread id (best effort: canonical addresses, else the keys of a virtual id). */
+    private fun groupMembersFor(threadId: String): List<String>? {
+        val tid = threadId.toLongOrNull()
+        if (tid != null) return Groups.minusSelf(recipients()[tid] ?: return null, selfKeys).takeIf { it.size >= 2 }
+        return Groups.keysOf(threadId)?.toList()?.takeIf { it.size >= 2 }
+    }
+
+    /** Android thread for a group send (creates it), so sent copies and replies share one id. */
+    fun groupThreadIdFor(members: List<String>): Long? = try {
+        Telephony.Threads.getOrCreateThreadId(ctx, members.toSet()).also { invalidateRecipients() }
+    } catch (e: Exception) { null }
+
+    /** Work out the user's own number (re-checked every 10 minutes). */
+    private fun refreshSelf(smsRows: List<Row>?, mmsRows: List<MmsRow>?) {
+        val now = System.currentTimeMillis()
+        if (selfAt != 0L && now - selfAt < 600_000) return
+        selfAt = now
+        val keys = HashSet<String>()
+        ownNumber?.let { Groups.key(it).takeIf { k -> k.isNotEmpty() }?.let { k -> keys += k } }
+        if (keys.isEmpty()) {
+            val mrows = mmsRows ?: mmsQuery(null, null, "${Telephony.Mms.DATE} DESC LIMIT 300")
+            val notSelf = HashSet<String>()
+            (smsRows ?: query(null, null, "${Telephony.Sms.DATE} DESC LIMIT 1500")).forEach { Groups.key(it.address).takeIf { k -> k.isNotEmpty() }?.let { k -> notSelf += k } }
+            val recips = recipients()
+            val ev = mrows.take(300).map { m ->
+                val a = mmsAddrs(m.id).filter { !Groups.isToken(it.address) }
+                Groups.Evidence(
+                    addrKeys = a.filter { it.type == Groups.FROM || it.type == Groups.TO || it.type == Groups.CC }.map { Groups.key(it.address) }.filter { it.isNotEmpty() }.toSet(),
+                    toKeys = a.filter { it.type == Groups.TO || it.type == Groups.CC }.map { Groups.key(it.address) }.filter { it.isNotEmpty() }.toSet(),
+                    threadRecipients = recips[m.threadId]?.map { Groups.key(it) }?.toSet(),
+                    isInbox = m.box == Telephony.Mms.MESSAGE_BOX_INBOX,
+                    fromKey = a.firstOrNull { it.type == Groups.FROM }?.let { Groups.key(it.address) },
+                )
+            }
+            Groups.guessSelf(ev, notSelf)?.let { keys += it }
+        }
+        selfKeys = keys
+        rebuildGroupIndex()
     }
 
     /** Finds the provider row the system wrote for a message we just sent or received (best effort). */
@@ -196,20 +373,9 @@ class SmsRepo(private val ctx: Context) {
 
     private fun mmsAddress(mid: Long, box: Int): String {
         // 137 = From, 151 = To (PduHeaders)
-        val want = if (box == Telephony.Mms.MESSAGE_BOX_INBOX) 137 else 151
-        try {
-            cr.query(Uri.parse("content://mms/$mid/addr"), arrayOf("address", "type"), null, null, null)?.use { c ->
-                var any: String? = null
-                while (c.moveToNext()) {
-                    val a = c.getString(0) ?: continue
-                    if (a == "insert-address-token") continue
-                    if (c.getInt(1) == want) return a
-                    if (any == null) any = a
-                }
-                if (any != null) return any
-            }
-        } catch (e: Exception) { }
-        return ""
+        val want = if (box == Telephony.Mms.MESSAGE_BOX_INBOX) Groups.FROM else Groups.TO
+        val rows = mmsAddrs(mid).filter { !Groups.isToken(it.address) }
+        return (rows.firstOrNull { it.type == want } ?: rows.firstOrNull())?.address ?: ""
     }
 
     private fun imageBounds(partId: Long): Pair<Int, Int>? = try {
@@ -231,7 +397,8 @@ class SmsRepo(private val ctx: Context) {
         cr.openInputStream(Uri.parse("content://mms/part/${p.id}"))?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
     } catch (e: Exception) { "" }
 
-    fun mmsJson(m: MmsRow, withSizes: Boolean = false, address: String? = null): JSONObject {
+    fun mmsJson(m: MmsRow, withSizes: Boolean = false, address: String? = null, convId: String? = null, members: List<String> = membersOf(m)): JSONObject {
+        val isGroup = members.size >= 2
         val parts = if (m.mType == 130) emptyList() else mmsParts(m.id)
         val text = parts.filter { it.mime == "text/plain" }.joinToString("\n") { partText(it) }.trim()
         val pics = JSONArray()
@@ -249,7 +416,12 @@ class SmsRepo(private val ctx: Context) {
             else -> text
         }
         return JSONObject().apply {
-            put("id", "mms:${m.id}"); put("threadId", m.threadId.toString()); put("address", address ?: mmsAddress(m.id, m.box))
+            val addr = address ?: mmsAddress(m.id, m.box)
+            put("id", "mms:${m.id}"); put("threadId", convId ?: conversationIdFor(m, members)); put("address", addr)
+            if (isGroup) {
+                put("group", true)
+                if (m.box == Telephony.Mms.MESSAGE_BOX_INBOX) put("from", JSONObject().put("address", addr).put("name", nameFor(addr) ?: JSONObject.NULL))
+            }
             put("body", body); put("date", m.dateMs); put("dir", if (m.box == Telephony.Mms.MESSAGE_BOX_INBOX) "in" else "out")
             mmsStatus(m)?.let { put("status", it) }
             if (m.box == Telephony.Mms.MESSAGE_BOX_FAILED) put("error", JSONObject().put("code", "generic_failure").put("message", "This picture message didn't send."))
@@ -269,16 +441,6 @@ class SmsRepo(private val ctx: Context) {
         return if (gif) "📷 GIF" else if (parts.length() > 1) "📷 ${parts.length()} pictures" else "📷 Picture"
     }
 
-    private fun mmsThreadJson(tid: Long, last: MmsRow, unread: Int, fallbackAddress: String?): JSONObject {
-        val msg = mmsJson(last)
-        val addr = msg.optString("address").ifEmpty { fallbackAddress ?: "" }
-        return JSONObject().apply {
-            put("id", tid.toString()); put("address", addr); put("name", nameFor(addr) ?: JSONObject.NULL)
-            put("snippet", mmsSnippet(msg)); put("date", last.dateMs); put("unread", unread)
-            put("lastDir", msg.optString("dir")); put("lastStatus", if (msg.has("status")) msg.getString("status") else JSONObject.NULL)
-        }
-    }
-
     /** Highest id of a downloaded inbox MMS (to spot new ones later). */
     fun maxInboxMmsId(): Long = mmsQuery("${Telephony.Mms.MESSAGE_BOX} = 1 AND ${Telephony.Mms.MESSAGE_TYPE} = 132", null, "${Telephony.Mms._ID} DESC LIMIT 1").firstOrNull()?.id ?: 0L
 
@@ -286,11 +448,14 @@ class SmsRepo(private val ctx: Context) {
     fun newInboxMms(afterId: Long): List<MmsRow> =
         mmsQuery("${Telephony.Mms.MESSAGE_BOX} = 1 AND ${Telephony.Mms.MESSAGE_TYPE} = 132 AND ${Telephony.Mms._ID} > ?", arrayOf(afterId.toString()), "${Telephony.Mms._ID} ASC LIMIT 10")
 
-    /** The Sent/Outbox row the system wrote for an MMS we just sent (best effort). */
-    fun findRecentSentMms(address: String, since: Long): JSONObject? {
-        val k = phoneKey(address)
+    /** The Sent/Outbox row the system wrote for an MMS we just sent to `to` (one person or a group; best effort). */
+    fun findRecentSentMms(to: List<String>, since: Long): JSONObject? {
+        val want = Groups.groupKey(Groups.minusSelf(to, selfKeys))
         val rows = mmsQuery("${Telephony.Mms.MESSAGE_BOX} IN (2,4) AND ${Telephony.Mms.DATE} >= ?", arrayOf(((since - 120_000) / 1000).toString()), "${Telephony.Mms.DATE} DESC LIMIT 6")
-        for (r in rows) { val j = mmsJson(r); if (phoneKey(j.optString("address")) == k) return j }
+        for (r in rows) {
+            val mem = membersOf(r)
+            if (Groups.groupKey(mem) == want) return mmsJson(r, members = mem)
+        }
         return null
     }
 
