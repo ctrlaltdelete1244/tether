@@ -7,7 +7,7 @@ import { prepareAttachment, attachmentBudget } from "./imaging.js";
 import { RelayTransport, DemoTransport } from "./transport.js";
 import { FakeWatch } from "./demo.js";
 
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 const DEFAULT_RELAY = "https://tether-relay-wy1m.onrender.com"; // Render free web service (relay/)
 const OLD_DEFAULT_RELAYS = ["https://tether-relay.onrender.com"]; // placeholder used before the relay was deployed
 const LS_KEY = "tether.v1";
@@ -25,7 +25,12 @@ function saveSettings() { localStorage.setItem(LS_KEY, JSON.stringify(settings))
 function safeJSON(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 
 // ---------- runtime state ----------
-const store = new Store();
+const READ_KEY = "tether.readMarks";
+function loadReadMarks() { try { return JSON.parse(localStorage.getItem(READ_KEY) || "{}") || {}; } catch { return {}; } }
+const store = new Store({ readMarks: loadReadMarks(), saveReadMarks: (m) => {
+  const keep = Object.entries(m).sort((x, y) => y[1] - x[1]).slice(0, 300);
+  localStorage.setItem(READ_KEY, JSON.stringify(Object.fromEntries(keep)));
+} });
 let transport = null;
 let conn = { state: "offline", info: {} };
 let route = { view: "list" };        // {view:"list"} | {view:"thread", id} | {view:"new"}
@@ -328,7 +333,7 @@ function renderMessages(forceBottom) {
 }
 // ---------- pictures in messages ----------
 const isGif = (p) => /gif/i.test((p && p.mime) || "");
-function wantVariant(m, p) { return liveIds.has(m.id) || (p.size && p.size <= 100 * 1024) ? "full" : "thumb"; }
+function wantVariant(m, p) { return isGif(p) || liveIds.has(m.id) || (p.size && p.size <= 100 * 1024) ? "full" : "thumb"; }
 function mediaEl(m, p) {
   const style = p.width && p.height ? `aspect-ratio:${p.width} / ${p.height}` : null;
   const el = h("button", { class: "media" + (isGif(p) ? " gif" : ""), type: "button", style, title: isGif(p) ? "GIF · tap to open" : "Tap to view full size" });

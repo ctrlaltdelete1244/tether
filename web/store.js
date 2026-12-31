@@ -4,8 +4,11 @@ import { T, STATUS, phoneKey, partsLabel } from "./protocol.js";
 const RANK = { sending: -1, queued: 0, sent: 1, delivered: 2 };
 
 export class Store {
-  constructor({ now = () => Date.now(), uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36) } = {}) {
+  constructor({ now = () => Date.now(), uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36), readMarks = {}, saveReadMarks = null } = {}) {
     this.now = now; this.uid = uid;
+    // threadId -> date (ms) of the newest message the user has seen here. The watch can't mark texts read
+    // (only the default SMS app can), so its unread counts never drop; we remember what was read ourselves.
+    this.readMarks = { ...(readMarks || {}) }; this.saveReadMarks = saveReadMarks;
     this.reset();
     this.listeners = new Set();
   }
@@ -42,10 +45,20 @@ export class Store {
   totalUnread() { let n = 0; for (const t of this.threads.values()) n += t.unread || 0; return n; }
 
   // ---------- applying watch messages ----------
+  /** Unread count after discounting messages already read in this browser. */
+  _effectiveUnread(t, watchUnread, prevUnread = 0, isNewIncoming = false) {
+    const mark = this.readMarks[t.id];
+    if (!mark) return watchUnread || 0;
+    if (!t.date || t.date <= mark) return 0;
+    if (this.loaded.has(t.id)) return (this.messages.get(t.id) || []).filter(m => m.dir === "in" && m.date > mark).length;
+    if (isNewIncoming) return Math.min(watchUnread || 0, (prevUnread || 0) + 1) || 1;
+    return Math.max(1, Math.min(watchUnread || 0, prevUnread || 1));
+  }
   _upsertThread(s) {
     if (!s || !s.id) return null;
     const prev = this.threads.get(s.id) || {};
     const t = { ...prev, ...s, provisional: false };
+    if (typeof s.unread === "number") t.unread = this._effectiveUnread(t, s.unread, prev.unread);
     // keep a locally newer snippet (e.g. a send the watch hasn't reported yet)
     if (prev.date && s.date && prev.date > s.date) Object.assign(t, { snippet: prev.snippet, date: prev.date, lastDir: prev.lastDir, lastStatus: prev.lastStatus });
     this.threads.set(s.id, t);
@@ -104,10 +117,12 @@ export class Store {
       }
       case T.INCOMING: {
         const m = msg.message; if (!m) break;
-        const t = this._upsertThread(msg.thread || { id: m.threadId, address: m.address });
+        const prevUnread = (this.threads.get((msg.thread && msg.thread.id) || m.threadId) || {}).unread || 0;
+        const { unread: _u, ...threadInfo } = msg.thread || { id: m.threadId, address: m.address };
+        const t = this._upsertThread(threadInfo);
         this._mergeMessages(t.id, [m]);
         this._refreshSnippet(t.id);
-        if (msg.thread && typeof msg.thread.unread === "number") t.unread = msg.thread.unread;
+        if (msg.thread && typeof msg.thread.unread === "number") t.unread = this._effectiveUnread(t, msg.thread.unread, prevUnread, true);
         this.emit("incoming", { thread: t, message: m });
         this.emit("messages", t.id); this.emit("threads"); break;
       }
@@ -182,7 +197,14 @@ export class Store {
     this.emit("messages", threadId);
   }
   markRead(threadId) {
-    const t = this.threads.get(threadId); if (!t || !t.unread) return false;
+    const t = this.threads.get(threadId); if (!t) return false;
+    const list = this.messages.get(threadId) || [];
+    const newest = Math.max(t.date || 0, list.length ? list[list.length - 1].date || 0 : 0);
+    if (newest && newest !== this.readMarks[threadId] && !String(threadId).startsWith("new:")) {
+      this.readMarks[threadId] = newest;
+      if (this.saveReadMarks) { try { this.saveReadMarks(this.readMarks); } catch { } }
+    }
+    if (!t.unread) return false;
     t.unread = 0;
     for (const m of this.messages.get(threadId) || []) if (m.dir === "in") m.read = true;
     this.emit("threads");
