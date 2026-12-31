@@ -4,8 +4,9 @@ import { Store } from "./store.js";
 import { RelayTransport, DemoTransport } from "./transport.js";
 import { FakeWatch } from "./demo.js";
 
-const VERSION = "0.1.0";
-const DEFAULT_RELAY = "https://tether-relay.onrender.com"; // not deployed yet — change in Settings once the relay is live
+const VERSION = "0.2.0";
+const DEFAULT_RELAY = "https://tether-relay-wy1m.onrender.com"; // Render free web service (relay/)
+const OLD_DEFAULT_RELAYS = ["https://tether-relay.onrender.com"]; // placeholder used before the relay was deployed
 const LS_KEY = "tether.v1";
 const $ = (id) => document.getElementById(id);
 
@@ -14,6 +15,7 @@ const settings = Object.assign({
   relayUrl: DEFAULT_RELAY, pair: null, clientId: null, notify: false,
   enterSends: matchMedia("(pointer: fine)").matches, demo: false,
 }, safeJSON(localStorage.getItem(LS_KEY)));
+if (!settings.relayUrl || OLD_DEFAULT_RELAYS.includes(settings.relayUrl)) settings.relayUrl = DEFAULT_RELAY;
 if (!settings.clientId) settings.clientId = "c_" + Math.random().toString(36).slice(2, 12);
 saveSettings();
 function saveSettings() { localStorage.setItem(LS_KEY, JSON.stringify(settings)); }
