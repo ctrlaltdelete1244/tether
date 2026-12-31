@@ -2,17 +2,18 @@
 
 Send and read SMS that go out from a Galaxy Watch4 LTE's own number, typed on a laptop browser or a phone.
 
-**Status (2026-12-30): all three parts built.** Web client v0.2.0 (live: https://ctrlaltdelete1244.github.io/tether/),
-relay live at https://tether-relay-wy1m.onrender.com (Render free), Wear OS watch app 1.0.0 (`com.greywolf.tether`).
-Install on the watch: [WATCH_SETUP.md](WATCH_SETUP.md). Not yet tried on the real watch.
+**Status (2026-12-30 evening):** plain SMS confirmed working on Daniel's real watch (1.0.0). **Pictures & GIFs (MMS)** added:
+web client **0.3.0** (live: https://ctrlaltdelete1244.github.io/tether/), relay with binary frames (live at
+https://tether-relay-wy1m.onrender.com, Render free), Wear OS watch app **1.1.0** (`com.greywolf.tether`, versionCode 2).
+Install / upgrade on the watch: [WATCH_SETUP.md](WATCH_SETUP.md). MMS not yet tried on the real watch.
 
 | Part | Folder | Status |
 |---|---|---|
-| Web client (PWA) | `web/` | ✅ built, tested, deployed to GitHub Pages |
-| Protocol spec | `PROTOCOL.md` | ✅ v1 |
+| Web client (PWA) | `web/` | ✅ 0.3.0 built, tested, deployed to GitHub Pages |
+| Protocol spec | `PROTOCOL.md` | ✅ v1 + §5 pictures (binary frames) |
 | Mock relay + fake watch (dev/test) | `test/mock-relay.mjs` | ✅ reference for the real relay |
-| Relay server (Node `ws`, Render) | `relay/`, `render.yaml` | ✅ live: https://tether-relay-wy1m.onrender.com |
-| Wear OS watch app (`com.greywolf.tether`) | `watch/` | ✅ 1.0.0 built + signed; untested on hardware |
+| Relay server (Node `ws`, Render) | `relay/`, `render.yaml` | ✅ live (with binary frames): https://tether-relay-wy1m.onrender.com |
+| Wear OS watch app (`com.greywolf.tether`) | `watch/` | ✅ 1.1.0 built + signed; SMS works on hardware, MMS untested on hardware |
 
 ## Web client
 
@@ -24,12 +25,20 @@ Plain HTML/CSS/ES modules, no build step, no dependencies.
 * Incoming texts appear live; a toast when you're in another conversation, a system notification when Tether is in the
   background (turn on in Settings; Android needs the service worker, which is included).
 * SMS segment counter (GSM-7 160/153, Unicode 70/67) for long texts.
+* **Pictures & GIFs**: 🖼 button, paste (Ctrl+V) or drag-and-drop; preview tray with × to remove; up to 4 per message plus a
+  caption. Everything is shrunk **in the browser** to the carrier's MMS limit the watch reports (300 KB if unknown): photos →
+  JPEG; **GIFs stay animated** (smaller size → fewer colours → fewer frames, same total duration) using the vendored
+  `web/vendor/gifenc.esm.js` + `omggif.js` (MIT, no CDN); only if a GIF can't fit animated is a still frame sent, and you're
+  told. Received pictures show inline (animated GIFs play), tap for full size (Save button). Older pictures load as
+  thumbnails, full size on tap. Needs watch app 1.1.0+ and the updated relay (the app says so otherwise).
 * Connection states: waking relay (Render free tier sleeps), connecting, waiting for watch, connected, offline with backoff.
 * End-to-end encrypted (AES-256-GCM, key derived from the pairing code); the relay only sees a room id and sealed frames.
 * Installable PWA (manifest, icons, offline shell). Dark, one accent (teal). Two panes on wide screens, one pane on phones.
 
 Files: `index.html`, `app.css`, `app.js` (UI), `store.js` (state, no DOM), `protocol.js` (codes, keys, crypto, message
-types, SMS segments), `transport.js` (relay WebSocket + demo transport), `demo.js` (fake watch with made-up 555 numbers), `sw.js`, `manifest.webmanifest`, icons (`tools/make_icons.py` redraws the PNGs).
+types, SMS segments, binary chunks + reassembly), `transport.js` (relay WebSocket + demo transport), `media.js` (fetches
+pictures from the watch), `imaging.js` (photo/GIF shrinking), `vendor/` (GIF encoder/decoder), `demo.js` (fake watch with
+made-up 555 numbers, incl. a GIF), `sw.js`, `manifest.webmanifest`, icons (`tools/make_icons.py` redraws the PNGs).
 
 ### Run locally
 ```
@@ -68,6 +77,11 @@ connected), recent activity, a red card when sending is blocked, permission prom
 exponential backoff (1 s → 60 s), network-change reconnect, `/health` wake before connecting. SmsManager multipart send
 with per-part sent/delivered PendingIntents → `sms.status`; SMS_RECEIVED → `sms.incoming`; history from the Telephony
 provider (read-only, not the default SMS app), names from Contacts. Repeated `clientMsgId`s are ignored.
+**Pictures (1.1.0):** `mms.send` chunks are reassembled + SHA-256 checked, an m-send-req PDU is built in-app (`MmsPdu.kt`:
+SMIL + pictures + UTF-8 caption, multipart/related), written to `cache/mms/` and sent with `SmsManager.sendMultimediaMessage`
+through `MmsFileProvider` (content:// Uri); sent/failed via PendingIntent. MMS history + parts come from `content://mms`
+(merged with SMS), new incoming MMS are spotted by a ContentObserver, and pictures are streamed on request (`media.request`,
+thumbnails ≤ 360 px JPEG or the original). Carrier limit from `SmsManager.getCarrierConfigValues()` / CarrierConfigManager.
 
 Build (Hark sandbox): `cd watch && ./g.sh build testReleaseUnitTest assembleRelease` (local arm64 SDK, offline Gradle cache).
 Anywhere else: Android Studio / Gradle 8.9 + AGP 8.5.2 with `watch/keystore.properties` (`file=`, `password=`, `alias=tether`).
@@ -80,8 +94,10 @@ cd test && npm install
 node --test client.test.mjs relay-protocol.test.mjs relay-server.test.mjs   # 16: client + mock relay + REAL relay (relay/server.js)
 RELAY_URL=https://tether-relay-wy1m.onrender.com node --test relay-server.test.mjs   # same contract against the deployed relay
 CHROME=/path/to/chromium node ui-smoke.mjs          # 21 headless-browser checks, incl. pairing through relay + fake watch
-cd ../watch && ./g.sh t testReleaseUnitTest          # Kotlin crypto vs the JS (test/vectors/crypto-vectors.json) + screenshots
+node --test mms.test.mjs                            # 7: binary frames, chunk reassembly, GIF shrinking stays animated, fake-watch MMS send/receive
+CHROME=/path/to/chromium node ui-mms.mjs             # 22 headless checks: attach/paste/drop, photo→JPEG + GIF under the limit, receive, viewer, history
+cd ../watch && ./g.sh t testReleaseUnitTest          # 15: Kotlin crypto + binary frames vs the JS vectors, MMS PDU encoder, screenshots
 node tools/make_vectors.mjs                          # regenerate the shared vectors from web/protocol.js
 ```
 
-Not in v1: picture/group MMS; waking a sleeping watch from the browser (needs FCM or polling); forward secrecy.
+Not yet: group MMS, video/audio attachments; waking a sleeping watch from the browser (needs FCM or polling); forward secrecy.

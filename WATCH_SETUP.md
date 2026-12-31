@@ -1,12 +1,27 @@
 # Put Tether on your Galaxy Watch4 (Windows laptop, nothing to install)
 
+> **Already have Tether 1.0.0 on the watch? Upgrade to 1.1.0 (pictures & GIFs) in 5 steps:**
+> 1. Download the new APK (link below) into the same `platform-tools` folder as `adb.exe` (if Windows names it
+>    `tether-watch (1).apk`, delete the old one first and rename it to `tether-watch.apk`).
+> 2. Watch: **Developer options → Wireless debugging → Pair new device** → `adb pair IP:PAIRPORT` and type the 6-digit code.
+> 3. Back on the main **Wireless debugging** screen, note **IP address & port** → `adb connect IP:PORT`.
+> 4. Your watch shows up **twice** in `adb devices` (that's normal), so always name it with `-s`:
+>    ```
+>    adb -s IP:PORT install -r tether-watch.apk
+>    ```
+>    Wait for **Success**. Your pairing code and settings stay; no need to pair the browser again.
+> 5. Open Tether on the watch once so it reconnects, then reload the web page (it updates itself to 0.3.0).
+>
+> **Pictures need the watch's mobile data (LTE) on** — MMS goes through the carrier's picture server over mobile data,
+> even when the watch is on Wi-Fi.
+
 You'll use Google's own **adb** tool straight out of a zip file. Nothing gets installed on the laptop, and you delete the
 folder at the end. Takes about 10–15 minutes the first time.
 
 **You need:** your Windows laptop and the watch on the **same Wi-Fi network** (home Wi-Fi works; school, hotel or guest
 networks often block this), the watch charged above ~30%, and the Tether watch app file:
 
-**Tether watch APK (direct download):** https://drive.usercontent.google.com/download?id=1afi4chb4iFSQt6Tcu43i2AxnYkm9UsW9&export=download&confirm=t
+**Tether watch APK 1.1.0 — pictures & GIFs (direct download):** https://drive.usercontent.google.com/download?id=1WTPfISkjuYRx23GmIrVHYImQQx6mKAX5&export=download&confirm=t
 
 ---
 
@@ -129,4 +144,8 @@ To update Tether later: repeat Parts 1–4 with the new APK (same `adb install -
 | `more than one device/emulator` | Another phone is plugged in or connected. Add `-s` and the watch address: `adb -s 192.168.1.23:41235 install -r tether-watch.apk`. |
 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE` | An older copy signed differently is on the watch. `adb uninstall com.greywolf.tether`, then install again (you'll get a new pairing code). |
 | Tether shows **Texts can't be sent** | Samsung or the carrier refused the send. Try one text from Samsung Messages on the watch to confirm the watch number can text at all. If Samsung Messages works but Tether is blocked, tell Hark the exact message the watch shows. |
+| A picture says **Picture messages need the watch's mobile data** | Turn on Mobile data/LTE on the watch (Settings → Connections → Mobile networks). MMS can't go over Wi-Fi. |
+| A picture fails with **isn't set up for picture messages** / **MMS settings/APN** | The watch's Tello APN may lack MMS settings. Send one picture from Messages on the watch to check MMS works there at all; tell Hark what happens. |
+| A picture shows **Sent** but isn't in Messages on the watch | Android only files sent picture messages for some apps; the person still gets it. Ask them to confirm. |
+| Pictures you **receive** don't show up in Tether | Open Messages on the watch: it has to download the picture first (Tether reads what Messages saved). |
 | Laptop says **Waiting for your watch** for a long time | Open Tether on the watch: it reconnects right away. In "Only while a device is open" mode the watch checks every 2 minutes. |
