@@ -1,0 +1,11 @@
+{
+  "name": "tether-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Tether relay: pass-through WebSocket rooms for the Tether watch app and web client (PROTOCOL.md v1)",
+  "main": "server.js",
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "ws": "^8.18.0" }
+}
