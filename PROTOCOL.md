@@ -1,4 +1,4 @@
-# Tether protocol v1 (+ pictures, §5; group texts, §6)
+# Tether protocol v1 (+ pictures, §5; group texts, §6; reactions, §7 — client-side only)
 
 How the watch app, the relay and the web client talk. The web client (`web/`) implements the client side today;
 `test/mock-relay.mjs` is a working reference for the relay side and a Node fake watch. The real relay (`relay/`) and the
@@ -205,3 +205,47 @@ Group messages need the watch's mobile data like any MMS (`mms_no_data` otherwis
   1:1 texts and can't be regrouped.
 * A not-yet-downloaded MMS (m-type 130) only lists its sender, so it shows in that person's thread until downloaded.
 * If the own number can't be found or guessed, the user's number may show up as a group member.
+
+## 7. Reactions — added Jan 1, 2027 (web 0.5.0). Client-side only: no protocol, relay or watch change
+
+The watch line is plain SMS/MMS (no RCS), and SMS has no reactions. Phones work around that by sending an ordinary text that
+describes the reaction ("fallback text"). Tether reads and writes those texts in the browser (`web/reactions.js`); on the
+wire they are normal `sms.send` / group `mms.send` bodies and normal incoming messages. Older watch apps work unchanged.
+
+### Incoming: texts folded into badges
+Recognised (English; quotes curly “…” or straight "…"; invisible U+200A/U+200B/LRM padding and non-breaking spaces ignored):
+
+| From | Add | Remove |
+| --- | --- | --- |
+| iPhone classic tapbacks | `Liked` / `Loved` / `Disliked` / `Laughed at` / `Emphasized` / `Questioned` “…” → 👍 ❤️ 👎 😂 ‼️ ❓ | `Removed a like / a heart / a dislike / a laugh / an exclamation / an emphasis / a question mark / a question from “…”` |
+| iPhone iOS 18+ any emoji | `Reacted 😀 to “…”` | `Removed 😀 from “…”` |
+| Google Messages | `\u200a\u200b👍\u200b to “\u200a…\u200a”\u200a` (curly quotes, or straight with the U+200B marker) | `Removed 👍 from “…”` |
+| Pictures (no quote) | `Liked an image`, `Reacted 👍 to an image` (also a photo / a movie / a video / a GIF / an attachment / an audio message / a sticker) | `Removed a like from an image`, `Removed 👍 from an image` |
+
+Matching: the quote is compared with the **most recent earlier** message in the same thread (not itself a reaction):
+exact (whitespace-normalised, then case-insensitive), then prefix (the quote may be cut with "…" or "..."; prefixes under
+6 characters are not guessed). Picture reactions go to the latest earlier message with a matching attachment. **No match →
+the text stays an ordinary bubble.** One reaction per person per message: a new one replaces it; a removal takes off that
+person's reaction (even if the phone names it differently, e.g. Google shows an iPhone ❤️ as 😍). In groups the sender
+(`from`) is the reactor and the badge lists names. Folding is recomputed from the loaded messages on every render, so
+loading earlier messages can turn a stray reaction bubble into a badge.
+
+### Outgoing
+Long-press / hover button / right-click → picker. The reaction is sent as text through the existing send path (1:1
+`sms.send`, group `mms.send` with no attachments) and Daniel's own text is folded into his badge immediately (dimmed
+while sending). Format: **Google Messages' own SMS reaction shape for every emoji**,
+`\u200a\u200b<emoji>\u200b to “\u200a<quoted text>\u200a”\u200a`; removal `Removed <emoji> from “\u200a<quoted text>\u200a”`.
+Why: Google Messages sends exactly this between Android phones over SMS and shows it as a reaction, for any emoji and
+without remapping (its iPhone-tapback translation maps ❤️→😍, ‼️→😮, ❓→🤔 and only covers six reactions); the invisible
+marker keeps it from being read as a typed message. The whole message is quoted (both iPhone and Google quote in full,
+and the receiving phone matches the quote against its copy); past 300 characters it is cut with "…". Pictures have no
+text to quote, so they get the iPhone wording `Reacted 👍 to an image` (Google Messages can't react to MMS media, so
+Android shows that as text). A failed reaction send stays a bubble ("Reacted 👍 to “…”") that retries on tap.
+
+### Limits
+* iPhones over SMS and other non-Google apps (e.g. Samsung Messages with its own reactions off) may show Tether's
+  reactions as text ("👍 to “…”"). Removals in particular are less widely recognised than adds.
+* Reactions to messages older than what's loaded don't match until you tap "Load earlier messages".
+* A reaction to an edited/duplicated text matches the most recent copy.
+* Non-English phones word tapbacks differently; only English wording is recognised.
+* The watch's own Google Messages still shows incoming reactions its own way; Tether doesn't change what's on the watch.

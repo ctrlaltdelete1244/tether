@@ -36,13 +36,20 @@ Plain HTML/CSS/ES modules, no build step, no dependencies.
   header), each incoming message has the sender's name above it, the list snippet reads "Kyle: lol". Replies go to the
   whole group as one MMS (text-only allowed). **New** takes several people as chips (or numbers separated by commas) to
   start a group. Needs the watch's mobile data like pictures. Details and limits: PROTOCOL.md §6.
+* **Reactions** (0.5.0, client-side only — no watch or relay update): long-press a bubble (phone), or hover → ☺ button /
+  right-click (computer) for 👍 ❤️ 😂 😮 😢 👎 ‼️ ❓ or **+** any emoji (plus *Copy text*). SMS has no reactions, so a
+  reaction travels as an ordinary text: iPhone tapback texts ("Loved “…”", "Reacted 😀 to “…”", "Removed a like from
+  “…”", "Liked an image") and Google Messages' ("👍 to “…”", "Removed 👍 from “…”") are folded into a badge on the quoted
+  message instead of showing as bubbles; in groups the badge lists who reacted. Tether sends reactions in Google Messages'
+  own shape, quoting the whole message. Tap your own reaction (badge or the highlighted emoji in the picker) to remove it.
+  Details and limits: PROTOCOL.md §7; code in `web/reactions.js`.
 * Connection states: waking relay (Render free tier sleeps), connecting, waiting for watch, connected, offline with backoff.
 * End-to-end encrypted (AES-256-GCM, key derived from the pairing code); the relay only sees a room id and sealed frames.
 * Installable PWA (manifest, icons, offline shell). Dark, one accent (teal). Two panes on wide screens, one pane on phones.
 
 Files: `index.html`, `app.css`, `app.js` (UI), `store.js` (state, no DOM), `protocol.js` (codes, keys, crypto, message
 types, SMS segments, binary chunks + reassembly), `transport.js` (relay WebSocket + demo transport), `media.js` (fetches
-pictures from the watch), `imaging.js` (photo/GIF shrinking), `vendor/` (GIF encoder/decoder), `demo.js` (fake watch with
+pictures from the watch), `imaging.js` (photo/GIF shrinking), `reactions.js` (reaction texts ⇄ badges), `vendor/` (GIF encoder/decoder), `demo.js` (fake watch with
 made-up 555 numbers, incl. a GIF), `sw.js`, `manifest.webmanifest`, icons (`tools/make_icons.py` redraws the PNGs).
 
 ### Run locally
@@ -105,6 +112,9 @@ RELAY_URL=https://tether-relay-wy1m.onrender.com node --test relay-server.test.m
 CHROME=/path/to/chromium node ui-smoke.mjs          # 21 headless-browser checks, incl. pairing through relay + fake watch
 node --test mms.test.mjs                            # 7: binary frames, chunk reassembly, GIF shrinking stays animated, fake-watch MMS send/receive
 CHROME=/path/to/chromium node ui-mms.mjs             # 22 headless checks: attach/paste/drop, photo→JPEG + GIF under the limit, receive, viewer, history
+node --test group.test.mjs read-marks.test.mjs gif-loop.test.mjs reactions.test.mjs   # groups, read marks, GIF looping, reactions (19: formats, truncation, curly quotes, group senders, removal, no-match)
+CHROME=/path/to/chromium node ui-group.mjs           # 12 headless checks: group thread, senders, new group from chips
+CHROME=/path/to/chromium node ui-reactions.mjs       # 24 headless checks: badges from fallback texts, picker (hover/right-click/long-press), send + remove, live tapback
 cd ../watch && ./g.sh t testReleaseUnitTest          # 15: Kotlin crypto + binary frames vs the JS vectors, MMS PDU encoder, screenshots
 node tools/make_vectors.mjs                          # regenerate the shared vectors from web/protocol.js
 ```

@@ -1,6 +1,7 @@
 // A fake watch that speaks protocol v1, used by demo mode and the tests. All data is made up (555 numbers).
 import { T, STATUS, ERR, phoneKey, Reassembler, prepareTransfer, DEFAULT_MMS_MAX_BYTES, partsLabel, memberKey, uniqueRecipients, groupTitle } from "./protocol.js";
 import { GIFEncoder, quantize, applyPalette } from "./vendor/gifenc.esm.js";
+import { parseReaction } from "./reactions.js";
 
 /** A small made-up animated GIF (a bouncing teal ball) so the demo has a picture message without shipping files. */
 export function demoGif({ w = 160, h = 120, frames = 12, hue = 0 } = {}) {
@@ -60,6 +61,7 @@ function seed(now) {
       ["out", "I'll have the turn fix pushed by then", t(DAY + 4 * HOUR)],
       ["in", "Perfect. Also bring the spare battery.", t(DAY + 4 * HOUR - 10 * MIN)],
       ["out", "Will do 👍", t(DAY + 4 * HOUR - 8 * MIN)],
+      ["in", "Emphasized “Perfect. Also bring the spare battery.”", t(DAY + 4 * HOUR - 11 * MIN)],
     ], 0],
     ["Sam Carter", [
       ["in", "did you see the match last night", t(3 * HOUR + 20 * MIN)],
@@ -72,6 +74,7 @@ function seed(now) {
       ["out", "Can I take the car to practice?", t(5 * DAY)],
       ["in", "Yes. Gas is low.", t(5 * DAY - 30 * MIN)],
       ["out", "Filled it up 👍", t(4 * DAY + 20 * HOUR)],
+      ["in", "Loved “Filled it up 👍”", t(4 * DAY + 20 * HOUR - 5 * MIN)], // iPhone tapback → ❤️ badge
     ], 0],
     ["Jordan Lee", [
       ["in", "Here's the long message test so you can see how wrapping looks on the watch number side of things. It should split into multiple SMS segments when sent from the watch, and the app shows the segment count while you type.", t(6 * DAY)],
@@ -109,7 +112,12 @@ function seed(now) {
       [-1, "I'm in, after guitar", t(4 * HOUR + 50 * MIN)],
       [1, "same, I'll bring the field tiles", t(55 * MIN)],
       [0, "lol bet", t(41 * MIN)],
-    ];
+      // reactions arrive as texts in three phones' formats; the app folds them into badges
+      [2, "Loved “I'm in, after guitar”", t(4 * HOUR + 45 * MIN)],
+      [1, "\u200a\u200b😂\u200b to “\u200awho's coming to the scrim saturday\u200a”\u200a", t(54 * MIN)],
+      [2, "Liked “who's coming to the scrim saturday”", t(53 * MIN)],
+      [0, "Reacted 🔥 to “same, I'll bring the field tiles”", t(50 * MIN)],
+    ].sort((a, b) => a[2] - b[2]);
     messages.set(threadId, g.map(([who, body, date], i) => who < 0
       ? { id: "mms:" + (id++), threadId, address: members[0], body, date, dir: "out", status: STATUS.SENT, read: true, kind: "mms", group: true }
       : { id: "mms:" + (id++), threadId, address: members[who], body, date, dir: "in", read: true, kind: "mms", group: true,
@@ -222,7 +230,7 @@ export class FakeWatch {
       m.status = STATUS.SENT;
       this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.SENT });
       if (th.isGroup) { // MMS: no delivery reports; someone in the group answers
-        if (this.autoReply) this._later(2500 + Math.random() * 2500, () => {
+        if (this.autoReply && !parseReaction(body)) this._later(2500 + Math.random() * 2500, () => {
           const who = th.addresses[Math.floor(Math.random() * th.addresses.length)];
           const opts = REPLIES[this._nameFor(who)] || ["😂", "ok!"];
           this.receiveGroup(th.addresses, who, opts[Math.floor(Math.random() * opts.length)]);
@@ -232,7 +240,9 @@ export class FakeWatch {
       this._later(1400, () => {
         m.status = STATUS.DELIVERED;
         this.emit({ type: T.STATUS, clientMsgId, threadId: th.id, msgId: m.id, status: STATUS.DELIVERED });
-        if (this.autoReply && th.name && REPLIES[th.name]) {
+        if (this.autoReply && th.name === "Ava Nguyen" && !parseReaction(body)) { // Ava "has an iPhone": she tapbacks
+          this._later(2000, () => this.receive(th.address, `Loved “${body}”`));
+        } else if (this.autoReply && th.name && REPLIES[th.name] && !parseReaction(body)) {
           const opts = REPLIES[th.name];
           this._later(2500 + Math.random() * 3500, () => this.receive(th.address, opts[Math.floor(Math.random() * opts.length)]));
         }

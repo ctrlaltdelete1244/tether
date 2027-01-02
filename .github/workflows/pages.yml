@@ -21,7 +21,7 @@ jobs:
         run: |
           (cd relay && npm install --no-audit --no-fund)
           cd test && npm install --no-audit --no-fund ws@8
-          node --test client.test.mjs relay-protocol.test.mjs relay-server.test.mjs mms.test.mjs
+          node --test client.test.mjs relay-protocol.test.mjs relay-server.test.mjs mms.test.mjs reactions.test.mjs
   deploy:
     needs: test
     runs-on: ubuntu-latest

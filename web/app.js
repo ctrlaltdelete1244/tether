@@ -6,8 +6,9 @@ import { Media } from "./media.js";
 import { prepareAttachment, attachmentBudget } from "./imaging.js";
 import { RelayTransport, DemoTransport } from "./transport.js";
 import { FakeWatch } from "./demo.js";
+import { QUICK, foldReactions, summarize, myReaction, reactionText, describeReaction, parseReaction, emojiKey, isEmoji } from "./reactions.js";
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const DEFAULT_RELAY = "https://tether-relay-wy1m.onrender.com"; // Render free web service (relay/)
 const OLD_DEFAULT_RELAYS = ["https://tether-relay.onrender.com"]; // placeholder used before the relay was deployed
 const LS_KEY = "tether.v1";
@@ -256,7 +257,7 @@ function threadItem(t, q) {
     if (t.lastStatus === STATUS.FAILED) snippet.push(h("span", { class: "fail" }, "Not sent · "));
     else snippet.push("You: ");
   } else if (isGroup(t) && t.lastFrom) snippet.push(firstName(store.nameFor(t.lastFrom.address, t.lastFrom.name) || fmtPhone(t.lastFrom.address)) + ": ");
-  snippet.push(...[].concat(highlight(t.snippet || "", q)));
+  snippet.push(...[].concat(highlight(describeReaction(t.snippet) || t.snippet || "", q)));
   return h("button", { class: `thread-item${active ? " active" : ""}${t.unread ? " unread" : ""}`, role: "listitem", onclick: () => { $("search").value = ""; go("#/t/" + encodeURIComponent(t.id)); } },
     threadAvatar(t),
     h("div", { class: "meta" },
@@ -326,7 +327,9 @@ function renderMessages(forceBottom) {
     return;
   }
   const id = route.id;
-  const list = store.messages.get(id) || [];
+  const all = store.messages.get(id) || [];
+  const fold = foldReactions(all);                  // reaction texts → badges (reactions.js)
+  const list = all.filter(m => !fold.hidden.has(m));
   if (!store.loaded.has(id) && !list.length) { box.append(h("div", { class: "thread-loading" }, canSend() ? "Loading messages…" : "Messages load when your watch is connected.")); return; }
   if (store.hasMore.get(id)) box.append(h("button", { class: "load-more", onclick: () => loadEarlier(id) }, "Load earlier messages"));
   let lastDay = null;
@@ -347,11 +350,18 @@ function renderMessages(forceBottom) {
     const [ic, label] = m.dir === "out" ? statusIcon(m.status, m.error) : [null, ""];
     const info = h("div", { class: "info", title: m.error && m.error.code ? "Error: " + m.error.code : null }, fmtTime(m.date), ic ? " · " : null, ic, m.dir === "out" ? label : null);
     const err = m.status === STATUS.FAILED && m.error && m.error.message ? h("div", { class: "err" }, m.error.message) : null;
+    const failedReaction = m.dir === "out" && parseReaction(m.body) ? describeReaction(m.body) : null;
     const bubble = m.parts && m.parts.length
       ? h("div", { class: "bubble has-media" }, m.parts.map(p => mediaEl(m, p)), m.body ? h("div", { class: "cap" }, linkify(m.body)) : null)
-      : h("div", { class: "bubble" }, linkify(m.body || ""));
-    const el = h("div", { class: `msg ${m.dir} ${m.status || ""}${grouped || groupedOut ? " grouped" : ""}` }, bubble, info, err);
-    if (m.status === STATUS.FAILED) el.addEventListener("click", (e) => { if (!e.target.closest(".media")) retry(id, m); });
+      : h("div", { class: "bubble" }, failedReaction || linkify(m.body || ""));
+    const rs = fold.reactions.get(m);
+    const reactable = !!m.id || m.status === STATUS.SENT || m.status === STATUS.DELIVERED;
+    if (reactable) attachReactGestures(bubble, id, m);
+    const row = h("div", { class: "bubble-row" }, bubble,
+      reactable ? h("button", { class: "react-btn", type: "button", title: "React", "aria-label": "React", onclick: (e) => { e.stopPropagation(); openPicker(id, m, bubble); } }, "☺") : null);
+    const el = h("div", { class: `msg ${m.dir} ${m.status || ""}${grouped || groupedOut ? " grouped" : ""}${rs ? " has-reactions" : ""}` }, row,
+      rs ? reactionBadge(id, m, rs) : null, info, err);
+    if (m.status === STATUS.FAILED) el.addEventListener("click", (e) => { if (!e.target.closest(".media, .reactions, .react-btn")) retry(id, m); });
     box.append(el);
   });
   if (forceBottom || nearBottom) box.scrollTop = box.scrollHeight;
@@ -413,6 +423,90 @@ function refreshViewer() {
   const save = $("viewerSave");
   if (full) { save.hidden = false; save.href = full.url; save.download = "tether-" + (p.id || Date.now()) + (isGif(p) ? ".gif" : ".jpg"); } else save.hidden = true;
 }
+
+// ---------- reactions (client-side only: they travel as ordinary texts, see reactions.js) ----------
+let popEl = null, popFor = null;
+function closePop() { if (popEl) { popEl.remove(); popEl = null; popFor = null; } }
+function placePop(el, anchor) {
+  document.body.append(el);
+  const r = anchor.getBoundingClientRect(), pw = el.offsetWidth, ph = el.offsetHeight, vw = innerWidth, vh = innerHeight;
+  let top = r.top - ph - 8; if (top < 8) top = Math.min(vh - ph - 8, r.bottom + 8);
+  let left = r.left + r.width / 2 - pw / 2; left = Math.max(8, Math.min(vw - pw - 8, left));
+  el.style.top = Math.max(8, top) + "px"; el.style.left = left + "px";
+}
+function reactorName(w) { return w.self ? "You" : (store.nameFor(w.address, w.name) || fmtPhone(w.address) || "Someone"); }
+function openPicker(threadId, m, anchor) {
+  closePop();
+  const all = store.messages.get(threadId) || [];
+  const mine = myReaction(foldReactions(all).reactions.get(m));
+  const pick = (emoji) => { closePop(); const same = mine && emojiKey(mine.emoji) === emojiKey(emoji); sendReaction(threadId, m, same ? mine.emoji : emoji, same); };
+  const custom = h("input", { class: "react-custom", type: "text", placeholder: "Any emoji", "aria-label": "Any emoji", maxlength: "16", hidden: true, enterkeyhint: "send" });
+  custom.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return; e.preventDefault();
+    const v = custom.value.trim();
+    if (!isEmoji(v)) { toast("Type or paste one emoji."); return; }
+    pick(v);
+  });
+  const el = h("div", { class: "react-pop picker", role: "menu", "aria-label": "React to this message" },
+    h("div", { class: "react-row" },
+      QUICK.map(e => h("button", { type: "button", class: "react-choice" + (mine && emojiKey(mine.emoji) === emojiKey(e) ? " mine" : ""), title: mine && emojiKey(mine.emoji) === emojiKey(e) ? "Remove your reaction" : "React " + e, onclick: () => pick(e) }, e)),
+      mine && !QUICK.some(e => emojiKey(e) === emojiKey(mine.emoji)) ? h("button", { type: "button", class: "react-choice mine", title: "Remove your reaction", onclick: () => pick(mine.emoji) }, mine.emoji) : null,
+      h("button", { type: "button", class: "react-choice more", title: "Any emoji", "aria-label": "Any emoji", onclick: () => { custom.hidden = false; custom.focus(); } }, "+")),
+    custom,
+    m.body && !parseReaction(m.body) ? h("button", { type: "button", class: "react-copy", onclick: () => { closePop(); navigator.clipboard && navigator.clipboard.writeText(m.body).then(() => toast("Copied"), () => toast("Couldn't copy")); } }, "Copy text") : null);
+  el.addEventListener("click", (e) => e.stopPropagation());
+  popEl = el; popFor = m;
+  placePop(el, anchor);
+}
+function reactionBadge(threadId, m, rs) {
+  const groups = summarize(rs);
+  const label = groups.map(g => `${g.emoji} ${g.who.map(reactorName).join(", ")}`).join("\n");
+  return h("button", { class: "reactions", type: "button", title: label, "aria-label": "Reactions: " + label.replace(/\n/g, "; "),
+    onclick: (e) => { e.stopPropagation(); openReactionInfo(threadId, m, rs, e.currentTarget); } },
+    groups.map(g => h("span", { class: "r" + (g.mine ? " mine" : "") + (g.pending ? " pending" : "") }, g.emoji, g.count > 1 ? h("b", {}, String(g.count)) : null)));
+}
+function openReactionInfo(threadId, m, rs, anchor) {
+  closePop();
+  const rows = summarize(rs).map(g => {
+    const names = g.who.map(reactorName);
+    return g.mine
+      ? h("button", { type: "button", class: "react-who mine", title: "Remove your reaction", onclick: () => { closePop(); sendReaction(threadId, m, g.emoji, true); } },
+          h("span", { class: "e" }, g.emoji), h("span", {}, names.join(", ")), h("span", { class: "hint" }, g.pending ? "sending…" : "tap to remove"))
+      : h("div", { class: "react-who" }, h("span", { class: "e" }, g.emoji), h("span", {}, names.join(", ")));
+  });
+  const el = h("div", { class: "react-pop info" }, rows,
+    h("button", { type: "button", class: "react-copy", onclick: () => openPicker(threadId, m, anchor) }, myReaction(rs) ? "Change my reaction" : "Add a reaction"));
+  el.addEventListener("click", (e) => e.stopPropagation());
+  popEl = el; popFor = m;
+  placePop(el, anchor);
+}
+/** Send a reaction (or its removal) as a text through the normal send path: sms.send, or the group's mms.send. */
+async function sendReaction(threadId, target, emoji, remove) {
+  const t = store.threads.get(threadId);
+  if (!t) return;
+  const to = isGroup(t) ? [...t.addresses] : t.address;
+  const gb = groupBlocker(to); if (gb) { toast(gb); return; }
+  if (!canSend()) { toast("Not connected to your watch — the reaction wasn't sent."); return; }
+  const { payload } = store.addOutgoing(to, reactionText(emoji, target, remove));
+  try { await send(payload); } catch (e) { store.failLocal(payload.clientMsgId, "Couldn't reach the watch: " + e.message); }
+}
+/** Long-press (touch) and right-click open the picker. */
+function attachReactGestures(bubble, threadId, m) {
+  let timer = null, sx = 0, sy = 0, fired = false;
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  bubble.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse") return;
+    fired = false; sx = e.clientX; sy = e.clientY; cancel();
+    timer = setTimeout(() => { fired = true; timer = null; if (navigator.vibrate) try { navigator.vibrate(15); } catch { } openPicker(threadId, m, bubble); }, 450);
+  });
+  bubble.addEventListener("pointermove", (e) => { if (timer && Math.hypot(e.clientX - sx, e.clientY - sy) > 10) cancel(); });
+  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) bubble.addEventListener(ev, cancel);
+  bubble.addEventListener("contextmenu", (e) => { e.preventDefault(); cancel(); if (popFor !== m) openPicker(threadId, m, bubble); });
+  bubble.addEventListener("click", (e) => { if (fired) { e.stopPropagation(); e.preventDefault(); fired = false; } }, true);
+}
+document.addEventListener("click", (e) => { if (popEl && !popEl.contains(e.target)) closePop(); });
+document.addEventListener("pointerdown", (e) => { if (popEl && !popEl.contains(e.target) && !e.target.closest(".react-btn, .reactions")) closePop(); }, true);
+$("messages").addEventListener("scroll", () => { if (popEl && !popEl.contains(document.activeElement)) closePop(); }, { passive: true });
 
 function loadEarlier(id) {
   const list = store.messages.get(id) || [];
@@ -650,7 +744,7 @@ async function notifyIncoming(thread, message) {
     return;
   }
   const name = displayName(thread);
-  let text = message.body || ("📷 " + (partsLabel(message.parts) || "Picture"));
+  let text = describeReaction(message.body) || message.body || ("📷 " + (partsLabel(message.parts) || "Picture"));
   if (isGroup(thread) && message.dir === "in") text = firstName(senderLabel(message)) + ": " + text;
   if (!document.hidden) { toast(h("span", {}, h("b", {}, name), " ", text.length > 80 ? text.slice(0, 80) + "…" : text), () => go("#/t/" + encodeURIComponent(thread.id))); return; }
   if (!settings.notify || !("Notification" in window) || Notification.permission !== "granted") return;
@@ -809,7 +903,7 @@ window.addEventListener("drop", (e) => { if (hasFiles(e)) e.preventDefault(); })
 $("viewerClose").addEventListener("click", closeViewer);
 $("viewer").addEventListener("click", (e) => { if (e.target.id === "viewer" || e.target.classList.contains("viewer-body")) closeViewer(); });
 window.addEventListener("popstate", onRoute);
-window.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (!$("viewer").hidden) closeViewer(); else if (!$("settings").hidden) closeSettings(); else if (route.view !== "list") go("#/", true); } });
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (popEl) closePop(); else if (!$("viewer").hidden) closeViewer(); else if (!$("settings").hidden) closeSettings(); else if (route.view !== "list") go("#/", true); } });
 
 // service worker (offline shell + notifications)
 if ("serviceWorker" in navigator && location.protocol !== "file:") {
@@ -821,4 +915,4 @@ if ("serviceWorker" in navigator && location.protocol !== "file:") {
 route = parseHash();
 history.replaceState("root", "", location.hash || "#/");
 if (settings.demo || settings.pair) startConnection().then(onRoute); else renderAll();
-window.__tether = { store, settings, media, get conn() { return conn; }, get tray() { return tray; }, formatPairCode };
+window.__tether = { store, settings, media, closePop, get conn() { return conn; }, get tray() { return tray; }, formatPairCode };

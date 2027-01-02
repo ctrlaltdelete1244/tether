@@ -1,7 +1,7 @@
 // Tether service worker: caches the app shell for offline launch and handles notification taps.
 // Message contents are never cached here.
-const CACHE = "tether-shell-v5";
-const SHELL = ["./", "index.html", "app.css", "app.js", "protocol.js", "store.js", "transport.js", "demo.js", "media.js", "imaging.js",
+const CACHE = "tether-shell-v6";
+const SHELL = ["./", "index.html", "app.css", "app.js", "protocol.js", "store.js", "transport.js", "demo.js", "media.js", "imaging.js", "reactions.js",
   "vendor/gifenc.esm.js", "vendor/omggif.js",
   "manifest.webmanifest", "icon.svg", "icon-192.png", "icon-512.png", "icon-maskable-512.png"];
 
